@@ -1,0 +1,25 @@
+[Unit]
+Description=B300 Gateway WebUI control plane
+After=network-online.target gatewayd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=admin
+Group=admin
+WorkingDirectory=/home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway
+EnvironmentFile=/etc/b300/webui.env
+ExecStart=/usr/bin/python3 /home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway/webui.py --config /home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway/gateway.yaml
+Restart=on-failure
+RestartSec=2
+# WebUI uses only narrowly whitelisted gatewayd systemctl commands via sudoers.
+# This must stay false for sudo to execute those commands.
+NoNewPrivileges=false
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=false
+# WebUI may only manage the OTA library; it never opens the physical UART.
+ReadWritePaths=/home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway /home/admin/B300_OTA
+
+[Install]
+WantedBy=multi-user.target

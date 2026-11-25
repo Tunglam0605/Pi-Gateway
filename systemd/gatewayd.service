@@ -1,0 +1,23 @@
+[Unit]
+Description=B300 Protocol-aware Virtual Serial Gateway
+After=local-fs.target
+
+[Service]
+Type=simple
+User=admin
+Group=dialout
+WorkingDirectory=/home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway
+ExecStart=/usr/bin/python3 /home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway/gatewayd.py --config /home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway/gateway.yaml
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=false
+ProtectSystem=strict
+# Source is deployed under /home/admin, so systemd must be allowed to enter it.
+ProtectHome=false
+RuntimeDirectory=b300
+RuntimeDirectoryMode=0770
+ReadWritePaths=/run/b300
+
+[Install]
+WantedBy=multi-user.target

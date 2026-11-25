@@ -1,0 +1,23 @@
+[Unit]
+Description=B300 OTA recovery daemon
+BindsTo=gatewayd.service
+PartOf=gatewayd.service
+After=gatewayd.service
+
+[Service]
+Type=simple
+User=admin
+Group=dialout
+WorkingDirectory=/home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway
+ExecStart=/usr/bin/python3 /home/admin/TungLamvsOTA-B300/software/raspberry-pi-gateway/tools/otad.py
+Environment=B300_OTA_HOME=/home/admin/B300_OTA
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=false
+ReadWritePaths=/run/b300 /home/admin/B300_OTA
+
+[Install]
+WantedBy=multi-user.target

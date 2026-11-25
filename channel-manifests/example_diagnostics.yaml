@@ -1,0 +1,22 @@
+# Development-time input for tools/generate_channel.py; gatewayd never loads it.
+name: diagnostics
+
+channel:
+  virtual_port: tty-diagnostics
+  priority: 30
+  blocked_by: [ota]
+
+protocol:
+  framing: delimiter
+  marker: "$D,"
+  suffix: "\r\n"
+  max_frame: 1024
+
+# Catalogue only. Add protocol-local validation after the actual wire spec is known.
+frames:
+  rx:
+    - name: status
+      example: "$D,STATUS,OK\r\n"
+  tx:
+    - name: query
+      example: "$D,QUERY\r\n"

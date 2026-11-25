@@ -1,0 +1,89 @@
+# =============================================================================
+# CẤU HÌNH GATEWAY B300
+# =============================================================================
+# Chỉ gatewayd được phép mở UART vật lý. Mọi client dùng cổng ảo (PTY)
+# /run/b300/tty-<tên-kênh>; không client nào được mở /dev/serial/... trực tiếp.
+# Sau khi sửa: Kiểm tra → Lưu → Áp dụng & Restart (chỉ khi OTA đang rảnh).
+# =============================================================================
+version: 2                    # Phiên bản schema cấu hình Gateway
+
+# =============================================================================
+# RUNTIME — thư mục chứa các cổng ảo do gatewayd tạo
+# =============================================================================
+runtime:
+  directory: /run/b300        # /run/b300/tty-ota, /run/b300/tty-vda, ...
+
+# =============================================================================
+# DRIVERS — cổng vật lý; hiện chỉ được bật đúng một driver serial
+# =============================================================================
+drivers:
+  stm32_uart:                 # Tên driver, channel sẽ tham chiếu tên này
+    type: serial              # Driver UART/USB-UART dùng pyserial
+    enabled: true             # true = gatewayd mở UART vật lý này
+    label: Main STM32 RS485 # Tên hiển thị trên WebUI
+    connection:
+      port: /dev/serial/by-id/usb-1a86_USB_Dual_Serial_5AFA019614-if00 # RS485 EdgeBox đã kiểm chứng; ổn định qua reboot
+      baudrate: 230400        # Phải khớp baudrate STM32
+      data_bits: 8            # Số bit dữ liệu của một ký tự UART
+      parity: none            # none / even / odd
+      stop_bits: 1            # Số stop bit UART
+      flow_control: none      # none / rtscts / xonxoff
+    io:
+      read_size: 4096         # Số byte tối đa đọc trong một vòng I/O
+      read_timeout: 0.05      # Thời gian chờ đọc, đơn vị giây
+      write_timeout: 2.0      # Thời gian chờ ghi một frame, đơn vị giây
+
+# =============================================================================
+# PROTOCOLS — loại transport. MUX V1 chỉ bọc/tháo envelope, không parse payload.
+# =============================================================================
+protocols:
+  ota:                        # Protocol dành cho payload OTA
+    type: mux_v1              # Mọi dữ liệu COM3 đều đi qua MUX V1
+    protected: false          # Khóa quản lý OTA nằm tại channels.ota
+    label: B300 OTA           # Tên hiển thị trên WebUI
+    max_payload: 480          # Payload tối đa một frame MUX, byte
+  vda:                        # Protocol dành cho payload VDA
+    type: mux_v1              # Payload VDA cũng đi qua MUX V1
+    protected: false          # VDA là client thường, có thể quản lý qua WebUI
+    label: B300 VDA           # Tên hiển thị trên WebUI
+    max_payload: 480          # Payload tối đa một frame MUX, byte
+  mux_v1:                     # Protocol dùng chung khi đăng ký client MUX mới
+    type: mux_v1              # Envelope MUX V1 chuẩn B300
+    protected: false          # Client mới mặc định có thể quản lý qua WebUI
+    label: B300 MUX V1        # Tên transport dùng chung
+    max_payload: 480          # Payload tối đa một frame MUX, byte
+
+# =============================================================================
+# CHANNELS — ánh xạ MUX ID ↔ PTY. Mỗi channel là đúng một client.
+# enabled: true     → gatewayd tạo PTY và route kênh này.
+# protected: true   → không thể tắt/xóa trên WebUI; chỉ OTA được bảo vệ.
+# blocked_by: [ota] → chặn TX của channel khi OTA mode đang hoạt động.
+# =============================================================================
+channels:
+  # ---------------------------------------------------------------------------
+  # OTA — firmware update STM32; kênh bắt buộc và ưu tiên cao nhất.
+  # ---------------------------------------------------------------------------
+  ota:
+    enabled: true             # Luôn tạo /run/b300/tty-ota
+    protected: true           # OTA không được tắt/xóa qua WebUI
+    label: OTA Firmware Update # Tên hiển thị, không ảnh hưởng wire protocol
+    driver: stm32_uart        # Dùng UART vật lý đã khai báo phía trên
+    protocol: ota             # Tham chiếu protocols.ota
+    channel_id: 1             # MUX ID OTA, phải khớp Bootloader/Application
+    virtual_port: tty-ota     # Gateway tạo /run/b300/tty-ota
+    priority: 255             # Cao nhất; 255 dành riêng cho OTA
+    blocked_by: []            # OTA không bị chặn bởi mode nào
+
+  # ---------------------------------------------------------------------------
+  # VDA — giao tiếp VDA5050; client thường nhưng TX bị chặn khi OTA.
+  # ---------------------------------------------------------------------------
+  vda:
+    enabled: true             # Tạo /run/b300/tty-vda
+    protected: false          # Có thể bật/tắt hoặc xóa qua WebUI
+    label: VDA Communication  # Tên hiển thị, không ảnh hưởng wire protocol
+    driver: stm32_uart        # Dùng UART vật lý đã khai báo phía trên
+    protocol: vda             # Tham chiếu protocols.vda
+    channel_id: 2             # MUX ID VDA, phải khớp Application
+    virtual_port: tty-vda     # Gateway tạo /run/b300/tty-vda
+    priority: 60              # Thấp hơn OTA, cao hơn client thông thường
+    blocked_by: [ota]         # Chặn TX VDA trong OTA mode
