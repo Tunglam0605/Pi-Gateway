@@ -17,6 +17,8 @@ import shutil
 import socket
 import threading
 import time
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from datetime import datetime
 
 from core import (
@@ -38,9 +40,11 @@ from uart import (
     validate_application_target,
 )
 try:
+    from .ota_session import OtaSession, read_session
     from .control_socket import MAX_CONTROL_MESSAGE_BYTES, recv_json_message
     from .firmware_library_lock import firmware_library_lock
 except ImportError:  # Running tools/otad.py directly adds tools/ to sys.path.
+    from ota_session import OtaSession, read_session
     from control_socket import MAX_CONTROL_MESSAGE_BYTES, recv_json_message
     from firmware_library_lock import firmware_library_lock
 
@@ -54,6 +58,10 @@ class OtaDaemon:
     AUDIT_READ_LIMIT = 200
 
     def __init__(self, socket_path: pathlib.Path = OTAD_SOCKET) -> None:
+        from tools.laser_ota.jobs import LaserJobs
+        self.laser_jobs = LaserJobs(APP_HOME)
+        self.ota_session_path = APP_HOME / ".ota-session.json"
+        self._main_session = None
         self.socket_path = socket_path
         self.lock = threading.RLock()
         self.serial_port = None
@@ -84,6 +92,22 @@ class OtaDaemon:
         self._firmware_library_lease_deadline: float | None = None
         self.firmware_library_lock_path = APP_HOME / ".firmware-library.lock"
         self._folder_firmware_snapshot: dict | None = None
+
+    def _foreign_ota_session(self):
+        record = read_session(self.ota_session_path)
+        return bool(record and record.get('owner') != 'main')
+
+    def _claim_main_session(self):
+        if self._main_session is None:
+            session = OtaSession(self.ota_session_path)
+            session.claim('main', recover=True)
+            self._main_session = session
+        self._main_session.assert_owned('main')
+        self._main_session.activate()
+
+    def _laser_ota_guard(self):
+        if self._foreign_ota_session() or (APP_HOME / 'laser-canopen-ota/.laser-ota-incomplete.json').exists():
+            raise OtaProtocolError('Laser OTA owns the session or requires recovery')
 
     @property
     def auto_ota_state_path(self) -> pathlib.Path:
@@ -208,7 +232,7 @@ class OtaDaemon:
         if not isinstance(enabled, bool):
             return {"ok": False, "error": "auto OTA enabled must be a boolean"}
         with self.lock:
-            if self.phase != "IDLE" or self._upload_active():
+            if read_session(self.ota_session_path) or self.phase != "IDLE" or self._upload_active():
                 return {"ok": False, "error": "auto OTA can only change while otad is IDLE"}
             try:
                 self._store_auto_ota_enabled(enabled)
@@ -296,6 +320,11 @@ class OtaDaemon:
                     # A manually managed file may disappear between directory
                     # enumeration and stat.  Keep the last coherent snapshot.
                     pass
+            session = read_session(self.ota_session_path)
+            status['ota_session_protocol'] = 1
+            status['ota_session'] = ({key: session.get(key) for key in ('owner','phase','nodes')}
+                                     if session else None)
+            status['ota_recovery_required'] = bool(session and session.get('phase') == 'recovery_required')
             status["firmware_library_busy"] = lease_active or not acquired
             status["folder_firmware"] = self._summary(self._folder_firmware_snapshot)
         return status
@@ -424,6 +453,11 @@ class OtaDaemon:
             validate_application_target(firmware["manifest"], self.device)
         except OtaProtocolError as error:
             return False, str(error)
+        try:
+            self._laser_ota_guard()
+            self._claim_main_session()
+        except (OSError, RuntimeError, OtaProtocolError) as error:
+            return False, str(error)
         self.firmware = firmware
         self.ota_source = source
         self.manual_update_deadline = None
@@ -449,7 +483,8 @@ class OtaDaemon:
         with self.lock:
             if self._firmware_library_lease_active():
                 return {"ok": False, "error": "firmware library is already being changed"}
-            if (self.phase != "IDLE" or self.client is None or self._upload_active() or
+            if (read_session(self.ota_session_path) or self.laser_jobs.status()['running'] or
+                    self.phase != "IDLE" or self.client is None or self._upload_active() or
                     self.manual_update_deadline is not None):
                 return {"ok": False, "error": "otad must be connected and IDLE"}
             token = secrets.token_urlsafe(24)
@@ -517,6 +552,10 @@ class OtaDaemon:
                 "finished_at": self.finished_at,
                 "source": self.ota_source or "SYSTEM",
             }
+        if self._main_session is not None:
+            self._main_session.complete()
+            self._main_session.close()
+            self._main_session = None
         self.log("OTA completed; board entered APP", "OK")
         self.audit(self.ota_source or "SYSTEM", "ota_completed", self.progress_text, "OK")
 
@@ -592,6 +631,8 @@ class OtaDaemon:
                 "finished_at": self.finished_at,
                 "source": source,
             }
+        if self._main_session is not None:
+            self._main_session.fail(error)
         self.log(message, "ERR")
         self.audit(source, "ota_failed", message, "ERR")
 
@@ -613,7 +654,9 @@ class OtaDaemon:
                 self._auto_ota_disabled_notice_at = time.monotonic()
             return
         try:
+            self._laser_ota_guard()
             request = parse_update_check_frame(frame)
+            self._claim_main_session()
             device = parse_info(self.client.info())
             if request["board"] != device["board"]:
                 raise OtaProtocolError("OTACHECK board mismatch")
@@ -632,11 +675,19 @@ class OtaDaemon:
                 self.ota_source = source
                 self.audit(source, "ota_started", f"{source}: OTA started")
             self.log(f"OTACHECK: {message}" if started else f"OTACHECK blocked: {message}", "INFO")
-        except (OSError, OtaProtocolError) as error:
+        except (OSError, OtaProtocolError, RuntimeError) as error:
+            if self._main_session is not None:
+                self._main_session.fail(error)
             self.log(f"OTACHECK blocked: {error}", "WARN")
             self.audit(source, "otacheck_blocked", f"OTACHECK blocked: {error}", "WARN")
 
     def tick(self) -> None:
+        with self.lock:
+            if self._foreign_ota_session():
+                return
+            self._tick_serialized()
+
+    def _tick_serialized(self) -> None:
         with firmware_library_lock(
                 self.firmware_library_lock_path, exclusive=False, blocking=False) as acquired:
             if not acquired:
@@ -672,6 +723,8 @@ class OtaDaemon:
                 "finished_at": self.finished_at,
                 "source": "MANUAL",
             }
+            if self._main_session is not None:
+                self._main_session.fail('Manual update reset outcome unknown')
             self.log("Manual update request timed out waiting for OTACHECK", "WARN")
             self.audit("MANUAL", "update_check_timeout",
                        "Manual update request timed out waiting for OTACHECK", "WARN")
@@ -691,7 +744,33 @@ class OtaDaemon:
             return True
 
     def command(self, request: dict) -> dict:
+        with self.lock:
+            return self._command_serialized(request)
+
+    def _command_serialized(self, request: dict) -> dict:
+        if request.get('action') == 'info' and self._foreign_ota_session():
+            return {'ok': False, 'error': 'Laser OTA owns transport; INFO postponed'}
         action = request.get("action")
+        laser_library_actions = {'laser-promote': 'promote', 'laser-swap': 'swap', 'laser-delete': 'delete'}
+        if action in laser_library_actions:
+            if self.phase != 'IDLE' or self._upload_active() or self.manual_update_deadline is not None:
+                return {'ok': False, 'error': 'Wait for OTA to become idle'}
+            try:
+                self.laser_jobs.change_firmware(laser_library_actions[action], request.get('path'))
+            except (OSError, RuntimeError, ValueError) as error:
+                return {'ok': False, 'error': str(error)}
+            return {'ok': True}
+        if action == 'laser-status':
+            return self.laser_jobs.status()
+        if action in ('laser-start', 'laser-recover'):
+            if (self.client is None or self.phase != 'IDLE' or self._upload_active() or
+                    self.manual_update_deadline is not None or self._firmware_library_lease_active() or
+                    not self.device or self.device.get('mode') != 'APP' or self.device.get('firmware') != 0x10003):
+                return {'ok': False, 'error': 'Integrated Main APP and idle OTA required'}
+            try:
+                return self.laser_jobs.start(recover=action == 'laser-recover')
+            except (RuntimeError, OSError, ValueError) as error:
+                return {'ok': False, 'error': str(error)}
         if action == "firmware-library-lease-acquire":
             return self._acquire_firmware_library_lease()
         if action == "firmware-library-lease-release":
@@ -718,6 +797,10 @@ class OtaDaemon:
                 except (OSError, OtaProtocolError) as error:
                     return {"ok": False, "error": str(error)}
         if action == "request-update":
+            try:
+                self._laser_ota_guard()
+            except OtaProtocolError as error:
+                return {'ok': False, 'error': str(error)}
             with firmware_library_lock(
                     self.firmware_library_lock_path, exclusive=False,
                     blocking=False) as acquired:
@@ -733,8 +816,11 @@ class OtaDaemon:
                 if firmware is None:
                     return {"ok": False, "error": "no compatible firmware for connected board"}
                 try:
+                    self._claim_main_session()
                     self.client.request(b"#.UPDCHECK.@", b"#.UPDCHECK.OK.")
-                except (OSError, OtaProtocolError) as error:
+                except (OSError, OtaProtocolError, RuntimeError) as error:
+                    if self._main_session is not None:
+                        self._main_session.fail(error)
                     return {"ok": False, "error": str(error)}
                 self.firmware = firmware
                 self.ota_source = "MANUAL"

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from tools.ota_session import read_session, session_allows, session_epoch, session_path
+
 from .config import ChannelConfig, GatewayConfig
 from .drivers.base import BaseDriver
 from .protocols import (
@@ -44,6 +46,7 @@ class _ChannelRuntime:
     decoder: StreamDecoder
     port: VirtualSerialPort
     ingest_lock: asyncio.Lock
+    ota_epoch: Optional[str] = None
 
 
 class GatewayRouter:
@@ -52,6 +55,7 @@ class GatewayRouter:
     def __init__(self, config: GatewayConfig, driver: BaseDriver) -> None:
         self.config = config
         self.driver = driver
+        self.ota_session_path = session_path()
         self.turns = MuxTurns()
         self.channel_turns = {}
         self.link_generation = 0
@@ -88,6 +92,7 @@ class GatewayRouter:
                 decoder=StreamDecoder(protocol),
                 port=port,
                 ingest_lock=asyncio.Lock(),
+                ota_epoch=session_epoch(self.ota_session_path),
             )
             if channel_config.channel_id is not None:
                 self._mux_channels[channel_config.channel_id] = self._channels[channel_config.name]
@@ -107,6 +112,17 @@ class GatewayRouter:
     @property
     def active_modes(self) -> frozenset[str]:
         return frozenset(self._active_modes)
+
+    @property
+    def arbitration_status(self):
+        record = read_session(self.ota_session_path)
+        return {
+            "active_modes": sorted(self.active_modes),
+            "ota_session_protocol": 1,
+            "ota_session": (
+                {key: record.get(key) for key in ("owner", "phase", "nodes")} if record else None
+            ),
+        }
 
     @property
     def virtual_paths(self) -> dict[str, str]:
@@ -206,6 +222,25 @@ class GatewayRouter:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2.0, PHYSICAL_RECONNECT_MAX_DELAY)
 
+    def _discard_ota_input(self, runtime, epoch):
+        runtime.port.discard_input()
+        runtime.decoder.buffer.clear()
+        channel_id = runtime.config.channel_id
+        turns = self.channel_turns.get(runtime.config.name)
+        if turns is not None:
+            turns.reset()
+        if channel_id is not None:
+            # A sequence gap tells STM32 to discard a partial pre-OTA frame.
+            self._mux_sequences[channel_id] = (self._mux_sequences[channel_id] + 1) & 0xFFFF
+        runtime.ota_epoch = epoch
+        self._mux_stats["blocked"] += 1
+
+    def _session_allows_tx(self, name, epoch):
+        return (
+            epoch == session_epoch(self.ota_session_path)
+            and session_allows(self.ota_session_path, name)
+        )
+
     async def handle_virtual_bytes(
         self,
         channel_name: str,
@@ -216,12 +251,22 @@ class GatewayRouter:
         except KeyError as error:
             raise ValueError(f"unknown virtual channel: {channel_name}") from error
 
+        ingress_epoch = session_epoch(self.ota_session_path)
         async with runtime.ingest_lock:
+            current_epoch = session_epoch(self.ota_session_path)
+            if channel_name not in ("ota", "laser_ota") and (
+                current_epoch != runtime.ota_epoch or current_epoch != ingress_epoch
+            ):
+                self._discard_ota_input(runtime, current_epoch)
+                return
             if runtime.config.channel_id is not None:
-                await self._handle_mux_virtual_bytes(runtime, data)
+                await self._handle_mux_virtual_bytes(runtime, data, ingress_epoch)
                 return
             for frame in runtime.decoder.feed(data):
                 async with self._policy_lock:
+                    if not self._session_allows_tx(channel_name, ingress_epoch):
+                        self._mux_stats["blocked"] += 1
+                        return
                     blockers = set(runtime.config.blocked_by).intersection(
                         self._active_modes
                     )
@@ -235,9 +280,14 @@ class GatewayRouter:
                         continue
 
                     self._apply_action(runtime.protocol.on_tx(frame))
+                    async def transmit(data):
+                        if self._session_allows_tx(channel_name, ingress_epoch):
+                            await self.driver.write(data)
+
                     completion = await self.scheduler.enqueue(
                         frame,
                         runtime.config.priority,
+                        transmit,
                     )
 
                 try:
@@ -259,20 +309,25 @@ class GatewayRouter:
                     len(frame),
                 )
 
-    async def _handle_mux_virtual_bytes(self, runtime: _ChannelRuntime, data: bytes) -> None:
-        """Segment raw PTY bytes and enqueue complete MUX envelopes."""
+    async def _handle_mux_virtual_bytes(self, runtime: _ChannelRuntime, data: bytes, epoch) -> None:
+        """Queue complete requests and check ownership again at transmit time."""
         channel_id = runtime.config.channel_id
         assert channel_id is not None
         max_payload = self.config.protocol_for(runtime.config).max_frame
-        channel = self.channel_turns.get(runtime.config.name)
+        name = runtime.config.name
+        channel = self.channel_turns.get(name)
         generation = self.link_generation
-        if set(runtime.config.blocked_by).intersection(self._active_modes):
+        if (not self._session_allows_tx(name, epoch)
+                or set(runtime.config.blocked_by).intersection(self._active_modes)):
             self._mux_stats["blocked"] += 1
             return
         messages = (channel.split_requests(data, max_payload) if channel
                     else segment_payload(data, max_payload))
         for message in messages:
             async with self._policy_lock:
+                if not self._session_allows_tx(name, epoch):
+                    self._mux_stats["blocked"] += 1
+                    return
                 # The gateway never parses OTA inner payload.  Any byte sent
                 # through the protected OTA PTY starts exclusive ownership.
                 # Release is possible only after the physical APP_READY event.
@@ -288,7 +343,8 @@ class GatewayRouter:
                     if generation != self.link_generation:
                         raise ConnectionError("UART reconnected before transmission")
                     # OTA may have taken ownership after this job was enqueued.
-                    if set(runtime.config.blocked_by).intersection(self._active_modes):
+                    if (not self._session_allows_tx(name, epoch)
+                            or set(runtime.config.blocked_by).intersection(self._active_modes)):
                         self._mux_stats["blocked"] += 1
                         return
                     envelopes = bytearray()
@@ -297,7 +353,9 @@ class GatewayRouter:
                         envelopes.extend(encode_frame(channel_id, sequence, payload, max_payload=max_payload))
                         self._mux_sequences[channel_id] = (sequence + 1) & 0xFFFF
                     if channel:
-                        await self.turns.exchange(self.driver.write, channel, channel.key(request), bytes(envelopes))
+                        await self.turns.exchange(
+                            self.driver.write, channel, channel.key(request, request=True), bytes(envelopes)
+                        )
                     else:
                         await self.driver.write(bytes(envelopes))
                     self._mux_stats["tx_frames"] += (len(request) + max_payload - 1) // max_payload

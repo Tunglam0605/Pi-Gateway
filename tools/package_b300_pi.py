@@ -7,7 +7,7 @@ import tarfile
 
 def build(output):
     root = Path(__file__).resolve().parents[1]
-    inputs = ('gateway', 'tools', 'systemd', 'web-assets', 'channel-manifests',
+    inputs = ('gateway', 'agvctl2', 'tools', 'systemd', 'web-assets', 'channel-manifests',
               'docs', 'gatewayd.py', 'webui.py', 'gateway.yaml',
               'requirements-gateway.txt', 'README.md')
     with tarfile.open(output, 'w:gz', format=tarfile.USTAR_FORMAT) as archive:

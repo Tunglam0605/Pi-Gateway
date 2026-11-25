@@ -12,6 +12,7 @@ from typing import Awaitable, Callable, Optional
 try:
     import pty
     import tty
+    import termios
 except ImportError:  # pragma: no cover - Windows development host
     pty = None
     tty = None
@@ -98,6 +99,15 @@ class VirtualSerialPort:
             self._read_loop(), name=f"pty-{self.name}-read"
         )
         self._logger.info("virtual serial ready: %s -> %s", self.path, slave_path)
+
+    def discard_input(self) -> None:
+        """Drop pending client writes at an OTA boundary; keep the PTY open."""
+        if self._master_fd is not None:
+            try:
+                termios.tcflush(self._master_fd, termios.TCIFLUSH)
+            except OSError as error:
+                if error.errno not in {errno.EIO, errno.ENXIO}:
+                    raise
 
     async def stop(self) -> None:
         task, self._read_task = self._read_task, None

@@ -3,6 +3,9 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 
+from agvctl2.service_client import MAX_PAYLOAD as SERVICE_MAX_PAYLOAD, crc8
+from tools.laser_ota.laser_ota import CHUNK, parse_frame
+
 from .protocols.base import FrameProtocol
 from .protocols.decoder import StreamDecoder
 from .protocols.vda import VdaProtocol
@@ -28,13 +31,57 @@ class VdaTurnProtocol(VdaProtocol):
     max_frame = 2048
 
 
+class ServiceTurnProtocol(FrameProtocol):
+    marker = b"\xfd"
+    max_frame = SERVICE_MAX_PAYLOAD + 18
+
+    def frame_length(self, buffer):
+        if len(buffer) < 8:
+            return None
+        size = int.from_bytes(buffer[4:8], "little")
+        if size > SERVICE_MAX_PAYLOAD:
+            return -1
+        return size + 18 if len(buffer) >= size + 18 else None
+
+    def validate(self, frame):
+        return frame[-1] == 254 and frame[-2] == crc8(frame[:-2])
+
+
+class LaserOtaTurnProtocol(FrameProtocol):
+    marker = b"L"
+    max_frame = CHUNK + 16
+
+    def frame_length(self, buffer):
+        if len(buffer) < 3:
+            return None
+        if buffer[1:3] == b"7\x01":
+            return 22 if len(buffer) >= 22 else None
+        if buffer[1:3] != b"8\x01":
+            return -1
+        if len(buffer) < 14:
+            return None
+        size = int.from_bytes(buffer[12:14], "little")
+        if size > CHUNK:
+            return -1
+        return size + 16 if len(buffer) >= size + 16 else None
+
+    def validate(self, frame):
+        try:
+            parse_frame(frame)
+        except ValueError:
+            return False
+        return True
+
+
 class ChannelTurns:
     """A framing profile is optional. The default unit is one MUX envelope."""
     def __init__(self, config):
         profile = config.turn_profile
+        self.profile = profile
         self.channel_id = config.channel_id
         self.timeout = config.turn_timeout_ms / 1000
-        protocol = {"watch": WatchProtocol, "vda": VdaTurnProtocol}.get(profile)
+        protocol = {"watch": WatchProtocol, "vda": VdaTurnProtocol,
+                    "service": ServiceTurnProtocol, "laser_ota": LaserOtaTurnProtocol}.get(profile)
         self.requests = StreamDecoder(protocol()) if protocol else None
         self.responses = StreamDecoder(protocol()) if protocol else None
         self.key_slice = slice(4, 8) if profile == "watch" else slice(1, 4)
@@ -46,7 +93,14 @@ class ChannelTurns:
             return segment_payload(data, max_payload)
         return self.requests.feed(data)
 
-    def key(self, frame):
+    def key(self, frame, *, request=False):
+        if self.profile == "service":
+            return frame[1:4], frame[8:16]
+        if self.profile == "laser_ota":
+            protocol, kind, token, offset, _ = parse_frame(frame)
+            if request:
+                kind = 0x83 if protocol == "L8" and kind == 3 else 0x80
+            return protocol, kind, token, offset
         return frame[self.key_slice] if self.requests else None
 
     def matches(self, payload, key):

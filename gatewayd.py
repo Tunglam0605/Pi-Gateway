@@ -66,7 +66,7 @@ async def run(args: argparse.Namespace) -> None:
         previous: bytes | None = None
         last_write = 0.0
         while True:
-            payload = {"version": 1, "channels": router.client_status}
+            payload = {"version": 1, "channels": router.client_status, "arbitration": router.arbitration_status}
             previous, last_write = publish_status_file(
                 status_path,
                 payload,

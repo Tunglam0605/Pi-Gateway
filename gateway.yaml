@@ -98,3 +98,24 @@ channels:
     virtual_port: tty-vda     # Gateway tạo /run/b300/tty-vda
     priority: 60              # Thấp hơn OTA, cao hơn client thông thường
     blocked_by: [ota]         # Chặn TX VDA trong OTA mode
+
+  laser_ota:
+    enabled: true
+    protected: true
+    label: Laser CANopen OTA
+    driver: stm32_uart
+    protocol: mux_v1
+    channel_id: 7
+    virtual_port: tty-laser-ota
+    priority: 150
+    blocked_by: [ota]
+  service:
+    enabled: true
+    protected: false
+    label: agvctl2 Service
+    driver: stm32_uart
+    protocol: mux_v1
+    channel_id: 8
+    virtual_port: tty-service
+    priority: 30
+    blocked_by: [ota]

@@ -333,9 +333,10 @@ def validate_config(normalized: Mapping[str, Any], *, source_version: int = 2) -
             used_mux_ids.add(mux_id)
         elif "channel_id" in item:
             raise GatewayConfigError(f"channels.{name}.channel_id is only valid for mux_v1")
-        profile = item.get("turn_profile", name if name in ("vda", "watch") else "envelope")
-        if profile not in ("vda", "watch", "envelope"):
-            raise GatewayConfigError(f"channels.{name}.turn_profile must be vda, watch or envelope")
+        profiles = ("vda", "watch", "laser_ota", "service", "envelope")
+        profile = item.get("turn_profile", name if name in profiles else "envelope")
+        if profile not in profiles:
+            raise GatewayConfigError(f"channels.{name}.turn_profile must be one of {', '.join(profiles)}")
         turn_timeout = _integer(item.get("turn_timeout_ms", 80 if profile == "watch" else 120),
                                 f"channels.{name}.turn_timeout_ms", minimum=1, maximum=10000)
         channel = ChannelConfig(name, virtual_port, protocol,

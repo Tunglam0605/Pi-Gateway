@@ -272,6 +272,15 @@ body {
 .client-chip::before { content: ''; width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
 .client-chip code { color: var(--accent); font: inherit; }
 .client-chip small { color: var(--muted); font-weight: 500; overflow-wrap: anywhere; }
+#laserOtaCard { min-height: 0; padding: 10px 14px; }
+.laser-ota-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.laser-ota-heading h3 { margin: 0; font-size: 14px; }
+.laser-ota-heading .muted { overflow-wrap: anywhere; font-size: 13px; }
+.laser-ota-nodes:not(:empty) { margin-top: 8px; }
+.laser-chip { padding: 3px 8px; font-variant-numeric: tabular-nums; }
+.laser-chip::before { background: var(--muted); box-shadow: none; }
+.laser-chip[data-state="complete"]::before { background: var(--accent); }
+.laser-chip[data-state="failed"]::before { background: var(--danger); }
 .firmware-meta { display: block; margin-top: 7px; color: var(--muted); font-size: 13px; font-weight: 500; letter-spacing: 0; line-height: 1.4; overflow-wrap: anywhere; }
 .phase-badge { display: inline-flex; align-items: center; min-height: 30px; padding: 4px 10px; border-radius: 999px; background: var(--panel-alt); border: 1px solid var(--border); color: var(--text); font-size: 14px; font-weight: 700; letter-spacing: .02em; }
 .phase-complete { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 38%, var(--border)); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
@@ -332,6 +341,7 @@ button[onclick="logout()"]:hover { color: var(--text); background: var(--panel-a
 .btn-secondary:hover { border-color: var(--accent); }
 .btn-sm { padding: 4px 12px; font-size: 12px; }
 .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+.btn[hidden] { display: none; }
 .btn-outline:hover { border-color: var(--accent); color: var(--accent); }
 
 /* ── Form fields ───────────────────────────────────────────────── */
@@ -511,7 +521,7 @@ summary { cursor: pointer; font-weight: 600; }
 
   <div class="nav">
     <button class="active" data-page="tong-quan" onclick="showPage('tong-quan')"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg><span data-i18n="tabOverview">Tổng quan</span></button>
-    <button data-page="ota-library" onclick="showPage('ota-library')"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span data-i18n="tabOtaLibrary">Quản lý OTA</span></button>
+    <button data-page="ota-library" onclick="showPage('ota-library')"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span data-i18n="tabOtaLibrary">Quản lý firmware</span></button>
     <button data-page="gateway" onclick="showPage('gateway')"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg><span data-i18n="tabGateway">Cấu hình Gateway</span></button>
     <button data-page="modules" onclick="showPage('modules')"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M17 11a3 3 0 1 0-1.7-5.5M17 14c2.3.2 4 2.2 4 4.5"/></svg><span data-i18n="tabModules">Ứng dụng kết nối</span></button>
     <button data-page="notifications" onclick="showPage('notifications')"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg><span data-i18n="notifications">Thông báo chung</span><span id="notificationCount" class="notification-count">0</span></button>
@@ -561,10 +571,9 @@ summary { cursor: pointer; font-weight: 600; }
         <div class="stat-card"><label data-i18n="folderFirmware">Firmware trong thư mục Pi</label><div class="value" id="folderFirmware">—</div></div>
       </div>
 
-      <div style="display:flex;gap:8px;margin-bottom:16px;">
-        <button class="btn btn-primary" onclick="otaAction('info')" data-i18n="readInfo">Đọc thông tin STM32</button>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px;">
         <button class="btn btn-primary" onclick="otaAction('request-update')" data-i18n="requestOta">Yêu cầu STM32 kiểm tra & OTA</button>
-        <button id="autoOtaToggle" class="btn btn-outline" onclick="toggleAutoOta()">—</button>
+        <button class="btn btn-primary" id="laserStart" type="button" onclick="startLaserOta(false)" disabled data-i18n="laserOtaStart">OTA laser online</button>
       </div>
       <div id="otaActionMessage" class="muted" style="margin-bottom:12px;"></div>
 
@@ -573,6 +582,13 @@ summary { cursor: pointer; font-weight: 600; }
         <div id="progressText" class="muted" style="font-size:13px;"></div>
       </div>
 
+    </div>
+    <div class="stat-card" id="laserOtaCard">
+      <div class="laser-ota-heading">
+        <h3>OTA laser CANopen</h3>
+        <span id="laserState" class="muted" role="status" aria-live="polite">Đang đọc trạng thái…</span>
+      </div>
+      <div id="laserNodes" class="client-list laser-ota-nodes" role="list" aria-label="Tiến độ OTA theo Node-ID"></div>
     </div>
   </section>
 
@@ -583,11 +599,18 @@ summary { cursor: pointer; font-weight: 600; }
     <div class="card">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <div>
-          <h2 style="margin:0;" data-i18n="otaLibraryTitle">Quản lý OTA</h2>
+          <h2 style="margin:0;" data-i18n="otaLibraryTitle">Quản lý firmware</h2>
           <p class="muted" style="margin:6px 0 0;" data-i18n="otaLibraryDescription">Quản lý firmware chờ nạp và các bản đã sao lưu sau OTA thành công.</p>
         </div>
         <button class="btn btn-outline" type="button" onclick="refreshOtaLibrary()" data-i18n="otaLibraryRefresh">Làm mới danh sách</button>
       </div>
+      <div id="otaLibraryGroup">
+      <h3 data-i18n="mainFirmwareSection">Firmware STM32 Main</h3>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px;">
+        <button class="btn btn-outline" onclick="otaAction('info')" data-i18n="readInfo">Đọc thông tin STM32</button>
+        <button id="autoOtaToggle" class="btn btn-outline" onclick="toggleAutoOta()">—</button>
+      </div>
+      <div id="mainFirmwareMessage" class="muted" role="status"></div>
       <p id="otaLibraryNotice" class="ota-library-note" aria-live="polite"></p>
       <div class="ota-library-grid">
         <article class="ota-library-panel ota-library-panel-wide">
@@ -610,9 +633,43 @@ summary { cursor: pointer; font-weight: 600; }
           <div id="otaFirmwareList" class="ota-library-list"></div>
         </article>
         <article class="ota-library-panel">
-          <header><h3 data-i18n="otaLibraryBackups">Backup OTA thành công</h3></header>
+          <header><h3 data-i18n="otaLibraryBackups">Firmware sao lưu</h3></header>
           <code id="otaBackupDirectory" class="ota-library-path">—</code>
           <div id="otaBackupList" class="ota-library-list"></div>
+        </article>
+      </div>
+      </div>
+    </div>
+    <div class="card" id="laserLibraryGroup">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <h3 data-i18n="laserFirmwareSection">Firmware laser CANopen</h3>
+        <button class="btn btn-outline" id="laserRecover" type="button" onclick="startLaserOta(true)" hidden disabled data-i18n="laserOtaRecover">Phục hồi phiên dang dở</button>
+      </div>
+      <p id="laserLibraryNotice" class="ota-library-note" aria-live="polite"></p>
+      <div class="ota-library-grid">
+        <article class="ota-library-panel ota-library-panel-wide">
+          <header><h3 data-i18n="otaLibraryUploads">Firmware tải lên thủ công</h3></header>
+          <code id="laserUploadDirectory" class="ota-library-path">—</code>
+          <div class="ota-upload-controls">
+            <div class="ota-upload-field">
+              <label for="laserUploadInput" data-i18n="laserUploadChoose">Chọn firmware Laser APP2 (.bin)</label>
+              <input id="laserUploadInput" type="file" accept=".bin" aria-describedby="laserUploadHelp laserUploadStatus" onchange="updateOtaUploadSelection('laser')">
+            </div>
+            <button id="laserUploadButton" class="btn btn-primary" type="button" onclick="uploadOtaFirmware('laser')" disabled data-i18n="otaUploadButton">Tải lên Pi</button>
+            <small id="laserUploadHelp" class="ota-upload-help" data-i18n="laserUploadHelp">WebUI kiểm tra định dạng Laser APP2 trước khi lưu.</small>
+            <div id="laserUploadStatus" class="ota-upload-status" role="status" aria-live="polite"></div>
+          </div>
+          <div id="laserUploadList" class="ota-library-list ota-upload-list"></div>
+        </article>
+        <article class="ota-library-panel">
+          <header><h3 data-i18n="otaLibraryWaiting">Firmware chờ OTA</h3></header>
+          <code id="laserFirmwareDirectory" class="ota-library-path">—</code>
+          <div id="laserFirmwareList" class="ota-library-list"></div>
+        </article>
+        <article class="ota-library-panel">
+          <header><h3 data-i18n="otaLibraryBackups">Firmware sao lưu</h3></header>
+          <code id="laserBackupDirectory" class="ota-library-path">—</code>
+          <div id="laserBackupList" class="ota-library-list"></div>
         </article>
       </div>
     </div>
@@ -897,7 +954,7 @@ const LANG = {
     continueAction: 'Tiếp tục',
     cancelAction: 'Hủy',
     tabOverview: 'Tổng quan',
-    tabOtaLibrary: 'Quản lý OTA',
+    tabOtaLibrary: 'Quản lý firmware',
     tabGateway: 'Cấu hình Gateway',
     tabModules: 'Ứng dụng kết nối',
     tabYaml: 'YAML nâng cao',
@@ -915,11 +972,17 @@ const LANG = {
     runningFirmware: 'Firmware đang chạy',
     folderFirmware: 'Firmware trong thư mục Pi',
     noFirmware: 'Chưa có file HEX',
-    otaLibraryTitle: 'Quản lý OTA',
-    otaLibraryDescription: 'Chọn một backup để đổi với firmware đang chờ OTA. Không thay đổi file khi OTA đang chạy.',
+    otaLibraryTitle: 'Quản lý firmware',
+    mainFirmwareSection: 'Firmware STM32 Main',
+    laserFirmwareSection: 'Firmware laser CANopen',
+    laserUploadChoose: 'Chọn firmware Laser APP2 (.bin)',
+    laserUploadHelp: 'WebUI kiểm tra định dạng Laser APP2 trước khi lưu.',
+    laserOtaStart: 'OTA laser online',
+    laserOtaRecover: 'Phục hồi phiên dang dở',
+    otaLibraryDescription: 'Tải lên, chọn firmware chờ OTA và quản lý bản sao lưu cho Main và laser.',
     otaLibraryRefresh: 'Làm mới danh sách',
     otaLibraryWaiting: 'Firmware chờ OTA',
-    otaLibraryBackups: 'Backup OTA thành công',
+    otaLibraryBackups: 'Firmware sao lưu',
     otaLibraryUploads: 'Firmware tải lên thủ công',
     otaUploadChoose: 'Chọn firmware HEX hoặc BIN',
     otaUploadButton: 'Tải lên Pi',
@@ -934,7 +997,7 @@ const LANG = {
     otaLibraryEmptyBackup: 'Chưa có backup OTA nào.',
     otaLibraryVersionUnavailable: 'Không đọc được VER từ manifest firmware',
     otaLibrarySwap: 'Đổi vào firmware chờ OTA',
-    otaLibrarySwapConfirm: 'Đưa {name} sang firmware chờ OTA? File đang chờ OTA sẽ được chuyển vào đúng vị trí backup này.',
+    otaLibrarySwapConfirm: 'Đưa {name} sang firmware chờ OTA? Bản đang chờ OTA sẽ được đưa vào backup.',
     otaLibraryDelete: 'Xóa backup',
     otaLibraryDeleteConfirm: 'Xóa vĩnh viễn backup {name}? Không thể khôi phục file này.',
     otaLibraryDeleteError: 'Lỗi xóa backup: ',
@@ -1062,7 +1125,7 @@ const LANG = {
     continueAction: 'Continue',
     cancelAction: 'Cancel',
     tabOverview: 'Overview',
-    tabOtaLibrary: 'OTA Library',
+    tabOtaLibrary: 'Firmware Manager',
     tabGateway: 'Gateway Config',
     tabModules: 'Client modules',
     tabYaml: 'Advanced YAML',
@@ -1080,11 +1143,17 @@ const LANG = {
     runningFirmware: 'Running firmware',
     folderFirmware: 'Firmware in Pi folder',
     noFirmware: 'No HEX file',
-    otaLibraryTitle: 'OTA Library',
-    otaLibraryDescription: 'Choose a backup to swap with the firmware waiting for OTA. Files cannot be changed while OTA is active.',
+    otaLibraryTitle: 'Firmware Manager',
+    mainFirmwareSection: 'STM32 Main firmware',
+    laserFirmwareSection: 'CANopen laser firmware',
+    laserUploadChoose: 'Choose Laser APP2 firmware (.bin)',
+    laserUploadHelp: 'WebUI validates the APP2 format before saving.',
+    laserOtaStart: 'Update online lasers',
+    laserOtaRecover: 'Recover interrupted update',
+    otaLibraryDescription: 'Upload, select and manage backups for Main and laser firmware.',
     otaLibraryRefresh: 'Refresh list',
     otaLibraryWaiting: 'Firmware waiting for OTA',
-    otaLibraryBackups: 'Successful OTA backups',
+    otaLibraryBackups: 'Firmware backups',
     otaLibraryUploads: 'Manually uploaded firmware',
     otaUploadChoose: 'Choose HEX or BIN firmware',
     otaUploadButton: 'Upload to Pi',
@@ -1099,7 +1168,7 @@ const LANG = {
     otaLibraryEmptyBackup: 'No OTA backup is available.',
     otaLibraryVersionUnavailable: 'Firmware manifest VER is unavailable',
     otaLibrarySwap: 'Swap into waiting firmware',
-    otaLibrarySwapConfirm: 'Move {name} into firmware waiting for OTA? The current waiting firmware will be moved into this backup location.',
+    otaLibrarySwapConfirm: 'Move {name} into firmware waiting for OTA? The current waiting firmware will be backed up.',
     otaLibraryDelete: 'Delete backup',
     otaLibraryDeleteConfirm: 'Permanently delete backup {name}? This file cannot be recovered.',
     otaLibraryDeleteError: 'Error deleting backup: ',
@@ -1229,7 +1298,7 @@ function applyLang(lang) {
     }
   });
   if (latestStatus) renderStatus(latestStatus);
-  if (latestOtaLibrary) renderOtaLibrary(latestOtaLibrary);
+  for (const [kind, library] of Object.entries(latestOtaLibraries)) renderOtaLibrary(library, kind);
   renderNotifications();
   renderPriorityList();
   renderChannelTable();
@@ -1267,7 +1336,7 @@ let editingModuleName = null;
 let moduleLabelManual = false;
 let modulePortManual = false;
 let latestStatus = null;
-let latestOtaLibrary = null;
+const latestOtaLibraries = {};
 let discoveredPorts = [];
 let discoveredDevices = {};
 const MAX_SESSION_NOTIFICATIONS = 200;
@@ -1486,6 +1555,7 @@ function showPage(name) {
   document.querySelectorAll('.nav button, .page-tab').forEach(el => el.classList.toggle('active', el.dataset.page === name));
   history.replaceState(null, '', '#' + name);
   if (name === 'ota-library') void refreshOtaLibrary();
+  if (name === 'ota-library' || name === 'tong-quan') setTimeout(refreshLaserOta, 0);
   if (name === 'notifications') void refreshPersistentOtaNotifications();
 }
 
@@ -1666,61 +1736,69 @@ function otaLibraryVersion(file) {
   return `<span class="ota-library-version" title="VER ${esc(raw)}">VER ${semantic}</span>`;
 }
 
-function renderOtaLibrary(library) {
-  latestOtaLibrary = library;
+function firmwareLibraryElement(kind, suffix) {
+  return document.getElementById((kind === 'laser' ? 'laser' : 'ota') + suffix);
+}
+
+function firmwareLibraryUrl(kind) {
+  return kind === 'laser' ? '/api/laser-ota/library' : '/api/ota-library';
+}
+
+function renderOtaLibrary(library, kind = 'main') {
+  latestOtaLibraries[kind] = library;
   const waiting = Array.isArray(library.firmware) ? library.firmware : [];
   const backups = Array.isArray(library.backups) ? library.backups : [];
   const uploads = Array.isArray(library.uploads) ? library.uploads : [];
   const allowed = Boolean(library.swap_allowed);
   const promoteAllowed = Boolean(library.promote_allowed);
-  document.getElementById('otaFirmwareDirectory').textContent = library.firmware_directory || '—';
-  document.getElementById('otaBackupDirectory').textContent = library.backup_directory || '—';
-  document.getElementById('otaUploadDirectory').textContent = library.upload_directory || '—';
-  const itemMarkup = (file, action = '') => `<div class="ota-library-item"><div class="ota-library-item-main"><b>${esc(file.name)}</b><small>${esc(file.path)} · ${otaLibrarySize(file.size)} · ${otaLibraryTime(file.modified)}</small></div><div class="ota-library-item-end">${otaLibraryVersion(file)}${action}</div></div>`;
-  document.getElementById('otaUploadList').innerHTML = uploads.length
+  firmwareLibraryElement(kind, 'FirmwareDirectory').textContent = library.firmware_directory || '—';
+  firmwareLibraryElement(kind, 'BackupDirectory').textContent = library.backup_directory || '—';
+  firmwareLibraryElement(kind, 'UploadDirectory').textContent = library.upload_directory || '—';
+  const itemMarkup = (file, action = '') => `<div class="ota-library-item"><div class="ota-library-item-main"><b>${esc(file.name)}</b><small>${esc(file.path)} · ${otaLibrarySize(file.size)} · ${otaLibraryTime(file.modified)}</small></div><div class="ota-library-item-end">${kind === "laser" ? "" : otaLibraryVersion(file)}${action}</div></div>`;
+  firmwareLibraryElement(kind, 'UploadList').innerHTML = uploads.length
     ? uploads.map(file => itemMarkup(file,
         `<button class="btn btn-primary" type="button" data-promote-upload="${esc(file.path)}" ${promoteAllowed ? '' : 'disabled'}>${esc(t('otaUploadPromote'))}</button>`)).join('')
     : '';
-  document.getElementById('otaFirmwareList').innerHTML = waiting.length
+  firmwareLibraryElement(kind, 'FirmwareList').innerHTML = waiting.length
     ? waiting.map(file => itemMarkup(file)).join('')
     : `<div class="ota-library-empty">${esc(t('otaLibraryEmptyWaiting'))}</div>`;
-  document.getElementById('otaBackupList').innerHTML = backups.length
+  firmwareLibraryElement(kind, 'BackupList').innerHTML = backups.length
     ? backups.map(file => itemMarkup(file,
         `<button class="btn btn-primary" type="button" data-swap-backup="${esc(file.path)}" ${allowed ? '' : 'disabled'}>${esc(t('otaLibrarySwap'))}</button>` +
         `<button class="btn btn-danger" type="button" data-delete-backup="${esc(file.path)}" ${allowed ? '' : 'disabled'}>${esc(t('otaLibraryDelete'))}</button>`)).join('')
     : `<div class="ota-library-empty">${esc(t('otaLibraryEmptyBackup'))}</div>`;
-  const notice = document.getElementById('otaLibraryNotice');
+  const notice = firmwareLibraryElement(kind, 'LibraryNotice');
   const waitingForIdle = !promoteAllowed && uploads.length > 0;
   notice.classList.toggle('warning', !allowed || waitingForIdle);
   notice.textContent = !allowed ? t('otaLibraryBusy')
     : (!promoteAllowed && uploads.length ? t('otaLibraryWaitIdle') : t('otaLibraryReady'));
-  document.querySelectorAll('[data-swap-backup]').forEach(button => {
-    button.addEventListener('click', () => swapOtaBackup(button.dataset.swapBackup || ''));
+  firmwareLibraryElement(kind, 'LibraryGroup').querySelectorAll('[data-swap-backup]').forEach(button => {
+    button.addEventListener('click', () => swapOtaBackup(button.dataset.swapBackup || '', kind));
   });
-  document.querySelectorAll('[data-delete-backup]').forEach(button => {
-    button.addEventListener('click', () => deleteOtaBackup(button.dataset.deleteBackup || ''));
+  firmwareLibraryElement(kind, 'LibraryGroup').querySelectorAll('[data-delete-backup]').forEach(button => {
+    button.addEventListener('click', () => deleteOtaBackup(button.dataset.deleteBackup || '', kind));
   });
-  document.querySelectorAll('[data-promote-upload]').forEach(button => {
-    button.addEventListener('click', () => promoteOtaUpload(button.dataset.promoteUpload || ''));
+  firmwareLibraryElement(kind, 'LibraryGroup').querySelectorAll('[data-promote-upload]').forEach(button => {
+    button.addEventListener('click', () => promoteOtaUpload(button.dataset.promoteUpload || '', kind));
   });
 }
 
-function updateOtaUploadSelection() {
-  const input = document.getElementById('otaUploadInput');
-  const button = document.getElementById('otaUploadButton');
+function updateOtaUploadSelection(kind = 'main') {
+  const input = firmwareLibraryElement(kind, 'UploadInput');
+  const button = firmwareLibraryElement(kind, 'UploadButton');
   button.disabled = !input.files || input.files.length !== 1;
-  document.getElementById('otaUploadStatus').textContent = '';
+  firmwareLibraryElement(kind, 'UploadStatus').textContent = '';
 }
 
-async function uploadOtaFirmware() {
-  const input = document.getElementById('otaUploadInput');
-  const button = document.getElementById('otaUploadButton');
-  const status = document.getElementById('otaUploadStatus');
+async function uploadOtaFirmware(kind = 'main') {
+  const input = firmwareLibraryElement(kind, 'UploadInput');
+  const button = firmwareLibraryElement(kind, 'UploadButton');
+  const status = firmwareLibraryElement(kind, 'UploadStatus');
   const file = input.files && input.files[0];
   if (!file) return;
-  if (file.size > 2 * 1024 * 1024) {
+  if (file.size > (kind === 'laser' ? 0x1c800 : 2 * 1024 * 1024)) {
     status.classList.add('bad');
-    status.textContent = 'File vượt quá giới hạn 2 MiB.';
+    status.textContent = kind === 'laser' ? 'File vượt quá kích thước APP2.' : 'File vượt quá giới hạn 2 MiB.';
     return;
   }
   button.disabled = true;
@@ -1728,14 +1806,14 @@ async function uploadOtaFirmware() {
   status.classList.remove('bad');
   status.textContent = t('otaUploadUploading');
   try {
-    const response = await fetch('/api/ota-library/upload?filename=' + encodeURIComponent(file.name), {
+    const response = await fetch(firmwareLibraryUrl(kind) + '/upload?filename=' + encodeURIComponent(file.name), {
       method: 'POST', credentials: 'same-origin',
       headers: {'Content-Type': 'application/octet-stream'}, body: file
     });
     const result = await response.json();
     if (response.status === 401) { window.location.replace('/'); throw new Error('Phiên đăng nhập đã hết hạn'); }
     if (!response.ok) throw new Error(result.error || result.message || response.statusText);
-    renderOtaLibrary(result);
+    renderOtaLibrary(result, kind);
     input.value = '';
     status.textContent = t('otaUploadSuccess');
     addNotification(result.message || t('otaUploadSuccess'));
@@ -1748,57 +1826,61 @@ async function uploadOtaFirmware() {
   }
 }
 
-async function promoteOtaUpload(path) {
+async function promoteOtaUpload(path, kind) {
   const name = String(path).split('/').pop() || path;
   if (!(await confirmOperator(tf('otaUploadPromoteConfirm', {name}), t('otaLibraryTitle')))) return;
   try {
-    const result = await request('/api/ota-library/promote', {upload_path: path});
-    if (!result.refresh_error) renderOtaLibrary(result);
+    const result = await request(firmwareLibraryUrl(kind) + '/promote', {upload_path: path});
+    if (!result.refresh_error) renderOtaLibrary(result, kind);
     addNotification(result.message || t('otaUploadPromote'));
-    if (result.refresh_error) await refreshOtaLibrary();
-    await refreshOtaStatus(true);
+    if (result.refresh_error) await refreshFirmwareLibrary(kind);
+    await (kind === 'laser' ? refreshLaserOta() : refreshOtaStatus(true));
   } catch (error) {
-    const notice = document.getElementById('otaLibraryNotice');
+    const notice = firmwareLibraryElement(kind, 'LibraryNotice');
     notice.classList.add('warning');
     notice.textContent = t('otaUploadPromoteError') + error.message;
   }
 }
 
 async function refreshOtaLibrary() {
+  await Promise.all([refreshFirmwareLibrary('main'), refreshFirmwareLibrary('laser')]);
+}
+
+async function refreshFirmwareLibrary(kind) {
   try {
-    renderOtaLibrary(await request('/api/ota-library'));
+    renderOtaLibrary(await request(firmwareLibraryUrl(kind)), kind);
   } catch (error) {
-    const notice = document.getElementById('otaLibraryNotice');
+    const notice = firmwareLibraryElement(kind, 'LibraryNotice');
     notice.classList.add('warning');
     notice.textContent = 'Lỗi đọc thư viện OTA: ' + error.message;
   }
 }
 
-async function swapOtaBackup(path) {
+async function swapOtaBackup(path, kind) {
   const name = String(path).split('/').pop() || path;
   if (!(await confirmOperator(tf('otaLibrarySwapConfirm', {name}), t('otaLibraryTitle')))) return;
   try {
-    const result = await request('/api/ota-library/swap', {backup_path: path});
-    renderOtaLibrary(result);
+    const result = await request(firmwareLibraryUrl(kind) + '/swap', {backup_path: path});
+    renderOtaLibrary(result, kind);
     addNotification(result.message || t('otaLibraryReady'));
-    await refreshOtaStatus(true);
+    await (kind === 'laser' ? refreshLaserOta() : refreshOtaStatus(true));
   } catch (error) {
-    const notice = document.getElementById('otaLibraryNotice');
+    const notice = firmwareLibraryElement(kind, 'LibraryNotice');
     notice.classList.add('warning');
     notice.textContent = 'Lỗi đổi firmware: ' + error.message;
   }
 }
 
-async function deleteOtaBackup(path) {
+async function deleteOtaBackup(path, kind) {
   const name = String(path).split('/').pop() || path;
   if (!(await confirmOperator(tf('otaLibraryDeleteConfirm', {name}), t('otaLibraryTitle'), true))) return;
   try {
-    const result = await request('/api/ota-library/delete', {backup_path: path});
-    renderOtaLibrary(result);
+    const result = await request(firmwareLibraryUrl(kind) + '/delete', {backup_path: path});
+    renderOtaLibrary(result, kind);
     addNotification(result.message || t('otaLibraryDelete'));
-    await refreshOtaStatus(true);
+    await (kind === 'laser' ? refreshLaserOta() : refreshOtaStatus(true));
   } catch (error) {
-    const notice = document.getElementById('otaLibraryNotice');
+    const notice = firmwareLibraryElement(kind, 'LibraryNotice');
     notice.classList.add('warning');
     notice.textContent = t('otaLibraryDeleteError') + error.message;
   }
@@ -2412,6 +2494,77 @@ async function rollbackConfig() { if (!(await confirmOperator('Khôi phục file
 /* ── OTA polling ──────────────────────────────────────────────── */
 let otaPollTimer = null;
 let otaStatusInFlight = null;
+let laserRefreshBusy = false;
+let lastLaserRunning = false;
+let laserTimer = null;
+async function refreshLaserOta() {
+  if (laserRefreshBusy) return;
+  laserRefreshBusy = true;
+  clearTimeout(laserTimer);
+  try {
+    const data = await request('/api/laser-ota/status');
+    const sample = data.progress || {};
+    const report = data.report || {};
+    const status = sample.node_bytes ? sample : (report.final_status || {});
+    const selected = sample.nodes || report.nodes || [];
+    const ids = (report.targets || sample.target_mask) ? selected : [1,11,21,22,31,32,41,42,51,52];
+    const image = data.image;
+    const size = sample.image_bytes || report.image_bytes || image?.size;
+    const summary = data.state === 'IDLE' && image ? image.name : data.state;
+    document.getElementById('laserState').textContent = summary +
+      (sample.error ? ' · ' + sample.error : '') +
+      (!image ? ' · Chưa có firmware chờ OTA' : '');
+    const list = document.getElementById('laserNodes');
+    list.replaceChildren();
+    for (const id of selected) {
+      const index = ids.indexOf(id);
+      const written = status.node_bytes?.[index];
+      const failed = index >= 0 && !!((status.failed || 0) & (1 << index));
+      const verified = index >= 0 && !!((status.done || 0) & (1 << index));
+      const percent = verified ? '100%' : Number.isFinite(written) && size > 0
+        ? Math.floor(Math.max(0, Math.min(100, written * 100 / size))) + '%' : '—';
+      const chip = document.createElement('span');
+      chip.className = 'client-chip laser-chip';
+      chip.setAttribute('role', 'listitem');
+      chip.dataset.state = failed ? 'failed' : verified ? 'complete' : 'pending';
+      chip.title = 'Node ' + id + (Number.isFinite(written) ? ' · ' + written + ' byte' : '') +
+        (failed ? ' · Lỗi ' + (status.node_error?.[index] || status.error || '—') : '');
+      const code = document.createElement('code');
+      code.textContent = 'Node ' + id;
+      const value = document.createElement('small');
+      value.textContent = percent;
+      chip.append(code, value);
+      list.appendChild(chip);
+    }
+    document.getElementById('laserStart').disabled = !!data.ota_busy || !!data.running || !!data.recovery_required || !data.image;
+    document.getElementById('laserRecover').disabled = !!data.running || !data.recovery_required || !data.image;
+    document.getElementById('laserRecover').hidden = !data.recovery_required;
+    if (data.running) laserTimer = setTimeout(refreshLaserOta, 1000);
+    else if (lastLaserRunning && document.getElementById('ota-library').classList.contains('active'))
+      void refreshFirmwareLibrary('laser');
+    lastLaserRunning = !!data.running;
+  } catch (error) {
+    document.getElementById('laserState').textContent = error.message;
+    document.getElementById('laserStart').disabled = true;
+    document.getElementById('laserRecover').disabled = true;
+    if (lastLaserRunning) laserTimer = setTimeout(refreshLaserOta, 2500);
+  } finally { laserRefreshBusy = false; }
+}
+async function startLaserOta(recover) {
+  if (!(await confirmOperator(recover ? 'Phục hồi toàn bộ các laser trong phiên dang dở bằng đúng firmware cũ?' :
+      'Pi sẽ tạm chặn điều khiển và nạp firmware cho toàn bộ laser online. Tiếp tục?', 'OTA Laser'))) return;
+  document.getElementById('laserStart').disabled = true;
+  document.getElementById('laserRecover').disabled = true;
+  try {
+    await request(recover ? '/api/laser-ota/recover' : '/api/laser-ota/start', {});
+    lastLaserRunning = true;
+    await refreshLaserOta();
+  } catch (error) {
+    await refreshLaserOta();
+    document.getElementById(recover ? 'laserLibraryNotice' : 'laserState').textContent = error.message;
+  }
+}
+
 let otaFastPolling = false;
 let lastOtaStatusNoticeKey = '';
 let otaStatusNoticeBaselineSet = false;
@@ -2484,7 +2637,7 @@ function otaErrorMessage(error) {
 }
 async function otaAction(action) {
   if (action === 'request-update' && !(await confirmOperator('STM32 sẽ dừng theo quy trình an toàn, reset vào Bootloader và chỉ OTA khi Pi có firmware khác version. Tiếp tục?', 'Xác nhận yêu cầu OTA'))) return;
-  const msg = document.getElementById('otaActionMessage');
+  const msg = document.getElementById(action === 'request-update' ? 'otaActionMessage' : 'mainFirmwareMessage');
   msg.textContent = action === 'request-update' ? 'Đang yêu cầu STM32 kiểm tra cập nhật…' : 'Đang đọc STM32…';
   try {
     const response = await request('/api/ota/' + action, {});
@@ -2503,7 +2656,7 @@ async function toggleAutoOta() {
     ? 'Bật OTA tự động? Pi sẽ xử lý OTACHECK từ STM32.'
     : 'Tắt OTA tự động? Pi sẽ bỏ qua OTACHECK; phù hợp khi nạp bằng ST-Link.';
   if (!(await confirmOperator(question, enabled ? 'Bật OTA tự động' : 'Tắt OTA tự động'))) return;
-  const msg = document.getElementById('otaActionMessage');
+  const msg = document.getElementById('mainFirmwareMessage');
   try {
     const response = await request('/api/ota/auto-ota', { enabled });
     msg.textContent = response.message || 'Đã cập nhật trạng thái OTA tự động';
@@ -2711,6 +2864,38 @@ class WebUiApplication:
             }
         return {"channels": channels}
 
+    def laser_ota_command(self, action):
+        if action not in ('laser-status', 'laser-start', 'laser-recover'):
+            raise ValueError('Unsupported laser OTA action')
+        return request_json(self.backend.otad_socket, {'action': action}, timeout=6.0 if action == 'laser-status' else 12.0)
+
+    def laser_library(self):
+        from tools.laser_ota.library import LaserLibrary
+        try:
+            laser = self.laser_ota_command('laser-status')
+            main = self.otad_command('status')
+            allowed = (main.get('phase') == 'IDLE' and laser.get('ok') is True
+                       and not laser.get('ota_busy') and not laser.get('recovery_required'))
+        except (OSError, RuntimeError, ValueError):
+            allowed = False
+        return LaserLibrary(self._ota_library_home()).status(allowed=allowed)
+
+    def upload_laser_image(self, filename, blob, *, select=False):
+        from tools.laser_ota.library import LaserLibrary
+        result = LaserLibrary(self._ota_library_home()).stage(filename, blob)
+        if select:
+            selected = self.change_laser_firmware('promote', result['path'])
+            if not selected.get('ok'):
+                raise RuntimeError(selected.get('error', 'Cannot select Laser firmware'))
+            return dict(result, ok=True)
+        return dict(self.laser_library(), message='Laser firmware uploaded and validated')
+
+    def change_laser_firmware(self, action, path):
+        result = request_json(self.backend.otad_socket, {'action': 'laser-' + action, 'path': path}, timeout=8)
+        if not result.get('ok'):
+            return result
+        return self.laser_library()
+
     def otad_command(self, action: str) -> dict[str, Any]:
         """Use the existing local otad control socket, never a gateway PTY."""
         if action not in {"status", "info", "request-update"}:
@@ -2718,7 +2903,7 @@ class WebUiApplication:
         response = request_json(
             self.backend.otad_socket,
             {"action": action},
-            timeout=2.0,
+            timeout=12.0 if action == "request-update" else 2.0,
         )
         self._invalidate_status_cache()
         return response
@@ -3299,7 +3484,7 @@ def make_handler(application: WebUiApplication):
             except ValueError as error:
                 raise ValueError("invalid request body length") from error
             if length > maximum_length:
-                raise OtaUploadTooLarge("firmware upload exceeds the 2 MiB limit")
+                raise OtaUploadTooLarge(f"firmware upload exceeds the {maximum_length}-byte limit")
             if length <= 0:
                 raise ValueError("invalid request body length")
             if self.headers.get_content_type() != "application/octet-stream":
@@ -3339,11 +3524,13 @@ def make_handler(application: WebUiApplication):
                 if self.path == "/api/status": self.respond(HTTPStatus.OK, application.status())
                 elif self.path == "/api/config": self.respond(HTTPStatus.OK, application.config())
                 elif self.path == "/api/serial-ports": self.respond(HTTPStatus.OK, application.serial_ports())
+                elif self.path == '/api/laser-ota/status': self.respond(HTTPStatus.OK, application.laser_ota_command('laser-status'))
+                elif self.path == '/api/laser-ota/library': self.respond(HTTPStatus.OK, application.laser_library())
                 elif self.path == "/api/ota/status": self.respond(HTTPStatus.OK, application.otad_command("status"))
                 elif self.path == "/api/ota/notifications": self.respond(HTTPStatus.OK, application.ota_notifications())
                 elif self.path == "/api/ota-library": self.respond(HTTPStatus.OK, application.ota_library())
                 else: self.respond(HTTPStatus.NOT_FOUND, {"error": "not found"})
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 self.respond(HTTPStatus.BAD_REQUEST, {"error": str(error)})
 
         def do_POST(self) -> None:
@@ -3362,13 +3549,25 @@ def make_handler(application: WebUiApplication):
                     self.discard_request_body()
                     application.logout(self.headers.get("Cookie"))
                     self.respond(HTTPStatus.OK, {"ok": True}, cookie=application.cookie_header("", clear=True)); return
+                if request_path in ('/api/laser-ota/library/upload', '/api/laser-ota/upload'):
+                    select = request_path == '/api/laser-ota/upload'
+                    filenames = parse_qs(parsed_path.query, keep_blank_values=True).get('filename', [])
+                    filename = 'firmware.app.bin' if select else filenames[0] if len(filenames) == 1 else None
+                    self.respond(HTTPStatus.CREATED,
+                                 application.upload_laser_image(filename, self.read_binary(0x1c800), select=select))
+                    return
                 if request_path == "/api/ota-library/upload":
                     filenames = parse_qs(parsed_path.query, keep_blank_values=True).get("filename", [])
                     filename = filenames[0] if len(filenames) == 1 else None
                     result = application.upload_ota_image(filename, self.read_binary(MAX_OTA_UPLOAD_BYTES))
                     self.respond(HTTPStatus.CREATED, result); return
                 payload = self.read_json()
-                actions = {"/api/config/validate": application.validate, "/api/config/diff": application.diff,
+                actions = {'/api/laser-ota/start': lambda _payload: application.laser_ota_command('laser-start'),
+                           '/api/laser-ota/recover': lambda _payload: application.laser_ota_command('laser-recover'),
+                           '/api/laser-ota/library/promote': lambda payload: application.change_laser_firmware('promote', payload.get('upload_path')),
+                           '/api/laser-ota/library/swap': lambda payload: application.change_laser_firmware('swap', payload.get('backup_path')),
+                           '/api/laser-ota/library/delete': lambda payload: application.change_laser_firmware('delete', payload.get('backup_path')),
+                           "/api/config/validate": application.validate, "/api/config/diff": application.diff,
                            "/api/config/save": application.save, "/api/config/apply": application.apply,
                            "/api/config/rollback": lambda _payload: application.rollback(),
                            "/api/ota/info": lambda _payload: application.otad_command("info"),

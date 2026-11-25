@@ -117,7 +117,11 @@ install -m 0600 -- "$SOURCE/tools/setup-watch-pi.pyz" "$SETUP"
 printf '%s  %s\n' '82a91d9334e48bdc728d6af1ef145a6feda1813a200059f7b384e630fe48eb22' "$SETUP" | sha256sum --check --status
 ensure_packages
 usermod -aG dialout "$RUN_USER"
-install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 "$ROOT" "$OTA_HOME/firmware" "$OTA_HOME/backup"
+install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 "$ROOT" "$OTA_HOME/firmware" "$OTA_HOME/backup" "$OTA_HOME/uploads"
+install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 \
+  "$OTA_HOME/laser-canopen-ota/uploads" \
+  "$OTA_HOME/laser-canopen-ota/firmware" \
+  "$OTA_HOME/laser-canopen-ota/backup"
 cp -a "$SOURCE/." "$ROOT/"
 chown -R "$RUN_USER:$RUN_GROUP" "$ROOT" "$OTA_HOME"
 
@@ -128,7 +132,7 @@ if [[ -n $LINK ]]; then
   [[ $LINK != rs485 ]] || label='Main STM32 RS485'
   sed -i -E "0,/^    label:/s|^    label:.*$|    label: $label|" "$ROOT/gateway.yaml"
 fi
-runuser -u "$RUN_USER" -- python3 -m compileall -q "$ROOT/gateway" "$ROOT/gatewayd.py" "$ROOT/tools"
+runuser -u "$RUN_USER" -- python3 -m compileall -q "$ROOT/gateway" "$ROOT/gatewayd.py" "$ROOT/tools" "$ROOT/agvctl2"
 cd "$ROOT"
 runuser -u "$RUN_USER" -- python3 -c "from gateway.config import load_gateway_config; load_gateway_config('gateway.yaml'); print('gateway.yaml OK')"
 
@@ -179,4 +183,9 @@ wait_symlink /run/b300/tty-watch 30
 /usr/bin/python3 -I "$SETUP" --serial /run/b300/tty-watch
 wait_service b300-watch 30
 wait_tcp 127.0.0.1 8765 30
-echo "Installed B300 Gateway and Watch at $ROOT"
+wait_symlink /run/b300/tty-laser-ota 30
+wait_symlink /run/b300/tty-service 30
+install -d -m 0755 /usr/local/bin
+printf '#!/bin/bash\nexec env PYTHONPATH=%q /usr/bin/python3 -m agvctl2 "$@"\n' "$ROOT" > /usr/local/bin/agvctl2
+chmod 0755 /usr/local/bin/agvctl2
+echo "Installed B300 Gateway, Watch and agvctl2 at $ROOT"
