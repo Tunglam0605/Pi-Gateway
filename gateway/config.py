@@ -88,6 +88,8 @@ class ChannelConfig:
     label: str = ""
     driver: str = "stm32_uart"
     channel_id: Optional[int] = None
+    turn_profile: str = "envelope"
+    turn_timeout_ms: int = 120
 
 
 @dataclass(frozen=True)
@@ -331,9 +333,14 @@ def validate_config(normalized: Mapping[str, Any], *, source_version: int = 2) -
             used_mux_ids.add(mux_id)
         elif "channel_id" in item:
             raise GatewayConfigError(f"channels.{name}.channel_id is only valid for mux_v1")
+        profile = item.get("turn_profile", name if name in ("vda", "watch") else "envelope")
+        if profile not in ("vda", "watch", "envelope"):
+            raise GatewayConfigError(f"channels.{name}.turn_profile must be vda, watch or envelope")
+        turn_timeout = _integer(item.get("turn_timeout_ms", 80 if profile == "watch" else 120),
+                                f"channels.{name}.turn_timeout_ms", minimum=1, maximum=10000)
         channel = ChannelConfig(name, virtual_port, protocol,
             _integer(item.get("priority", 0), f"channels.{name}.priority", minimum=0, maximum=255),
-            blocked_by, enabled, _boolean(item.get("protected", False), f"channels.{name}.protected"), str(item.get("label", name)), driver, mux_id)
+            blocked_by, enabled, _boolean(item.get("protected", False), f"channels.{name}.protected"), str(item.get("label", name)), driver, mux_id, profile, turn_timeout)
         if enabled:
             if not drivers[driver].enabled:
                 raise GatewayConfigError(f"channels.{name} uses a disabled driver")

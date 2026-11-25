@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from .drivers.base import BaseDriver
 
@@ -16,6 +16,7 @@ class _TxItem:
     sequence: int
     payload: bytes = field(compare=False)
     completion: asyncio.Future = field(compare=False)
+    transmit: Callable[[bytes], Awaitable[None]] = field(compare=False)
 
 
 class TxScheduler:
@@ -54,14 +55,14 @@ class TxScheduler:
                 )
 
     async def enqueue(
-        self, payload: bytes, priority: int
+        self, payload: bytes, priority: int, transmit: Optional[Callable[[bytes], Awaitable[None]]] = None
     ) -> asyncio.Future:
         if self._worker is None:
             await self.start()
         loop = asyncio.get_running_loop()
         completion = loop.create_future()
         item = _TxItem(
-            -int(priority), next(self._sequence), bytes(payload), completion
+            -int(priority), next(self._sequence), bytes(payload), completion, transmit or self.driver.write
         )
         await self.queue.put(item)
         return completion
@@ -74,8 +75,7 @@ class TxScheduler:
         while True:
             item = await self.queue.get()
             try:
-                # One driver.write call is one complete physical frame.
-                await self.driver.write(item.payload)
+                await item.transmit(item.payload)
             except Exception as error:
                 if not item.completion.done():
                     item.completion.set_exception(error)

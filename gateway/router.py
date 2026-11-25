@@ -20,6 +20,7 @@ from .protocols import (
     create_protocol_from_config,
 )
 from .protocols.mux import MuxV1Protocol
+from .watch_turn import ChannelTurns, MuxTurns
 from .scheduler import TxScheduler
 from .transports.mux_v1 import (
     CONTROL_CHANNEL_ID,
@@ -51,6 +52,9 @@ class GatewayRouter:
     def __init__(self, config: GatewayConfig, driver: BaseDriver) -> None:
         self.config = config
         self.driver = driver
+        self.turns = MuxTurns()
+        self.channel_turns = {}
+        self.link_generation = 0
         self.scheduler = TxScheduler(driver)
         self._logger = logging.getLogger("gateway.router")
         self._active_modes: set[str] = set()
@@ -88,6 +92,8 @@ class GatewayRouter:
             if channel_config.channel_id is not None:
                 self._mux_channels[channel_config.channel_id] = self._channels[channel_config.name]
                 self._mux_sequences[channel_config.channel_id] = 0
+                if channel_config.name != "ota":
+                    self.channel_turns[channel_config.name] = ChannelTurns(channel_config)
             else:
                 channel_protocols.append((channel_config.name, protocol))
 
@@ -116,6 +122,13 @@ class GatewayRouter:
             name: {
                 "virtual_path": str(runtime.port.path),
                 "client_connected": runtime.port.client_connected,
+                **({"mux_turn": True,
+                    "rs485_mux_turn": True,  # Compatibility with older Deploy clients.
+                    "turn_timeout_ms": runtime.config.turn_timeout_ms,
+                    "replies": self.channel_turns[name].completed,
+                    "timeouts": self.channel_turns[name].timed_out,
+                    **({"rs485_watch_turn": True} if name == "watch" else {})}
+                   if name in self.channel_turns else {}),
             }
             for name, runtime in self._channels.items()
         }
@@ -184,6 +197,11 @@ class GatewayRouter:
                     error,
                     delay,
                 )
+                self.link_generation += 1
+                self._physical_decoder.buffer.clear()
+                self.turns.reset()
+                for channel in self.channel_turns.values():
+                    channel.reset()
                 await self.driver.disconnect()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2.0, PHYSICAL_RECONNECT_MAX_DELAY)
@@ -246,7 +264,14 @@ class GatewayRouter:
         channel_id = runtime.config.channel_id
         assert channel_id is not None
         max_payload = self.config.protocol_for(runtime.config).max_frame
-        for payload in segment_payload(data, max_payload):
+        channel = self.channel_turns.get(runtime.config.name)
+        generation = self.link_generation
+        if set(runtime.config.blocked_by).intersection(self._active_modes):
+            self._mux_stats["blocked"] += 1
+            return
+        messages = (channel.split_requests(data, max_payload) if channel
+                    else segment_payload(data, max_payload))
+        for message in messages:
             async with self._policy_lock:
                 # The gateway never parses OTA inner payload.  Any byte sent
                 # through the protected OTA PTY starts exclusive ownership.
@@ -257,20 +282,36 @@ class GatewayRouter:
                 blockers = set(runtime.config.blocked_by).intersection(self._active_modes)
                 if blockers:
                     self._mux_stats["blocked"] += 1
-                    self._logger.warning("drop MUX TX channel=%s blocked_by=%s bytes=%d", runtime.config.name, ",".join(sorted(blockers)), len(payload))
+                    self._logger.warning("drop MUX TX channel=%s blocked_by=%s bytes=%d", runtime.config.name, ",".join(sorted(blockers)), len(message))
                     return
-                sequence = self._mux_sequences[channel_id]
-                envelope = encode_frame(channel_id, sequence, payload, max_payload=max_payload)
-                self._mux_sequences[channel_id] = (sequence + 1) & 0xFFFF
-                completion = await self.scheduler.enqueue(envelope, runtime.config.priority)
+                async def transmit(request):
+                    if generation != self.link_generation:
+                        raise ConnectionError("UART reconnected before transmission")
+                    # OTA may have taken ownership after this job was enqueued.
+                    if set(runtime.config.blocked_by).intersection(self._active_modes):
+                        self._mux_stats["blocked"] += 1
+                        return
+                    envelopes = bytearray()
+                    for payload in segment_payload(request, max_payload):
+                        sequence = self._mux_sequences[channel_id]
+                        envelopes.extend(encode_frame(channel_id, sequence, payload, max_payload=max_payload))
+                        self._mux_sequences[channel_id] = (sequence + 1) & 0xFFFF
+                    if channel:
+                        await self.turns.exchange(self.driver.write, channel, channel.key(request), bytes(envelopes))
+                    else:
+                        await self.driver.write(bytes(envelopes))
+                    self._mux_stats["tx_frames"] += (len(request) + max_payload - 1) // max_payload
+
+                completion = await self.scheduler.enqueue(message, runtime.config.priority, transmit)
             try:
                 await completion
-                self._mux_stats["tx_frames"] += 1
             except Exception as error:
                 self._logger.warning("drop MUX TX channel=%s because physical UART is unavailable (%s)", runtime.config.name, error)
                 return
 
     async def handle_physical_bytes(self, data: bytes) -> None:
+        if data:
+            self.turns.on_rx_bytes()
         for decoded in self._physical_decoder.feed(data):
             if decoded.channel == "__mux_v1__":
                 await self._handle_mux_physical_frame(decoded.frame)
@@ -313,6 +354,7 @@ class GatewayRouter:
             return
         if runtime.config.name == "ota" and "ota" in self._active_modes:
             self._refresh_mode_lease("ota", OTA_MODE_LEASE_SECONDS)
+        self.turns.on_payload(channel_id, payload)
         delivered = await runtime.port.write_to_client(payload)
         self._mux_stats["rx_frames"] += 1
         if not delivered:
@@ -344,6 +386,9 @@ class GatewayRouter:
         if action.activate_mode:
             if action.activate_mode not in self._active_modes:
                 self._active_modes.add(action.activate_mode)
+                for name, channel in self.channel_turns.items():
+                    if action.activate_mode in self._channels[name].config.blocked_by and channel.requests:
+                        channel.requests.buffer.clear()
                 self._logger.info("mode activated: %s", action.activate_mode)
 
         if action.release_mode:

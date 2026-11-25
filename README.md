@@ -1,3 +1,17 @@
+# B300 Pi Gateway + Watch · 2026-11-25
+
+Gói cài đầy đủ cho Pi, gồm Gateway MUX, VDA, OTA, Watch kênh 5 và chỉnh ngưỡng RX cho PL011 tương thích.
+Ví dụ cài mới từ thư mục đã giải nén, với xe dùng UART trực tiếp:
+
+```bash
+sudo bash tools/install_pi_gateway.sh --source "$PWD" --user admin --uart /dev/serial0
+```
+
+UART và RS485 dùng chung bộ điều phối hỏi–đáp MUX. Chọn đường dẫn cổng thực tế bằng `--uart`. Tuỳ chọn `--link` chỉ đổi nhãn hiển thị.
+Installer đầy đủ ghi lại gateway.yaml và cấu hình WebUI. Xe đã có cấu hình riêng có thể cập nhật bằng job Deploy của Runtime Monitor.
+Log `UART RX: verified` xác nhận ngưỡng RX 2 byte; `skipped` hoặc `deferred` cho biết lý do.
+Xem kết quả trên Pi bằng `cat /run/b300-uart-rx.status`. Gói không chứa firmware STM32.
+
 # B300 Raspberry Pi Gateway
 
 `gatewayd` là bộ điều phối serial cho B300. Nó sở hữu duy nhất UART vật lý kết nối STM32, tạo các cổng serial ảo cố định và chuyển frame về đúng client theo protocol.

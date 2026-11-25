@@ -60,6 +60,17 @@ protocols:
 # blocked_by: [ota] → chặn TX của channel khi OTA mode đang hoạt động.
 # =============================================================================
 channels:
+  watch:
+    enabled: true
+    protected: false
+    label: Watch
+    driver: stm32_uart
+    protocol: mux_v1
+    channel_id: 5
+    virtual_port: tty-watch
+    priority: 30
+    blocked_by: [ota]
+
   # ---------------------------------------------------------------------------
   # OTA — firmware update STM32; kênh bắt buộc và ưu tiên cao nhất.
   # ---------------------------------------------------------------------------

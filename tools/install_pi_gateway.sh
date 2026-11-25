@@ -19,6 +19,7 @@ check_platform() {
 
 ensure_packages() {
   local required=(python3 python3-serial python3-yaml)
+  if [[ ! -x /bin/busybox ]]; then required+=(busybox); fi
   MISSING_PACKAGES=()
   local package
   for package in "${required[@]}"; do
@@ -81,9 +82,10 @@ wait_tcp() {
   return 1
 }
 
-SOURCE=''; RUN_USER='admin'; UART=''; ROOT='/opt/b300-gateway'; WEB_BIND='0.0.0.0'; WEB_PORT='8080'
+LINK=''; SOURCE=''; RUN_USER='admin'; UART=''; ROOT='/opt/b300-gateway'; WEB_BIND='0.0.0.0'; WEB_PORT='8080'
 while (($#)); do
   case "$1" in
+    --link) LINK="$2"; shift 2;;
     --source) SOURCE="$2"; shift 2;; --user) RUN_USER="$2"; shift 2;; --uart) UART="$2"; shift 2;;
     --root) ROOT="$2"; shift 2;; --web-bind) WEB_BIND="$2"; shift 2;; --web-port) WEB_PORT="$2"; shift 2;;
     *) echo "Unknown argument: $1" >&2; exit 2;;
@@ -104,7 +106,15 @@ RUN_GROUP="$(id -gn -- "$RUN_USER")"
 [[ $RUN_HOME == /* && -n $RUN_GROUP ]] || { echo "Cannot resolve home/group for user: $RUN_USER" >&2; exit 2; }
 OTA_HOME="$RUN_HOME/B300_OTA"
 
+case "$LINK" in
+  ''|uart|rs485) ;;
+  *) echo '--link must be uart or rs485' >&2; exit 2;;
+esac
 check_platform
+SETUP=$(mktemp /tmp/b300-watch-install.XXXXXXXX)
+trap 'rm -f -- "$SETUP"' EXIT
+install -m 0600 -- "$SOURCE/tools/setup-watch-pi.pyz" "$SETUP"
+printf '%s  %s\n' '82a91d9334e48bdc728d6af1ef145a6feda1813a200059f7b384e630fe48eb22' "$SETUP" | sha256sum --check --status
 ensure_packages
 usermod -aG dialout "$RUN_USER"
 install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 "$ROOT" "$OTA_HOME/firmware" "$OTA_HOME/backup"
@@ -113,6 +123,11 @@ chown -R "$RUN_USER:$RUN_GROUP" "$ROOT" "$OTA_HOME"
 
 # The physical port is deliberately explicit: never fall back to ttyACM/ttyUSB.
 sed -i -E "0,/^[[:space:]]*port:/s|^[[:space:]]*port:.*$|      port: $UART # deployed stable UART|" "$ROOT/gateway.yaml"
+if [[ -n $LINK ]]; then
+  label='Main STM32 UART'
+  [[ $LINK != rs485 ]] || label='Main STM32 RS485'
+  sed -i -E "0,/^    label:/s|^    label:.*$|    label: $label|" "$ROOT/gateway.yaml"
+fi
 runuser -u "$RUN_USER" -- python3 -m compileall -q "$ROOT/gateway" "$ROOT/gatewayd.py" "$ROOT/tools"
 cd "$ROOT"
 runuser -u "$RUN_USER" -- python3 -c "from gateway.config import load_gateway_config; load_gateway_config('gateway.yaml'); print('gateway.yaml OK')"
@@ -160,4 +175,8 @@ wait_service b300-webui 30
 WEB_PROBE_HOST=$WEB_BIND
 [[ $WEB_PROBE_HOST == 0.0.0.0 ]] && WEB_PROBE_HOST=127.0.0.1
 wait_tcp "$WEB_PROBE_HOST" "$WEB_PORT" 30
-echo "Installed B300 gateway at $ROOT"
+wait_symlink /run/b300/tty-watch 30
+/usr/bin/python3 -I "$SETUP" --serial /run/b300/tty-watch
+wait_service b300-watch 30
+wait_tcp 127.0.0.1 8765 30
+echo "Installed B300 Gateway and Watch at $ROOT"
