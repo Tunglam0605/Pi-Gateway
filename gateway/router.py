@@ -37,6 +37,7 @@ from .virtual_serial import VirtualSerialPort
 PHYSICAL_RECONNECT_INITIAL_DELAY = 1.0
 PHYSICAL_RECONNECT_MAX_DELAY = 30.0
 OTA_MODE_LEASE_SECONDS = 60.0
+SERVICE_WHEEL_PRIORITY = 100
 
 
 @dataclass
@@ -360,7 +361,14 @@ class GatewayRouter:
                         await self.driver.write(bytes(envelopes))
                     self._mux_stats["tx_frames"] += (len(request) + max_payload - 1) // max_payload
 
-                completion = await self.scheduler.enqueue(message, runtime.config.priority, transmit)
+                priority = runtime.config.priority
+                # CH8 wheel-control v2 has a 300 ms watchdog. Promote only its
+                # command frames, keeping status/diagnostics at channel priority.
+                if (channel and channel.profile == "service" and len(message) == 34
+                        and message[3] == 18 and message[16:18] == b"\x02\x00"
+                        and 1 <= message[18] <= 4):
+                    priority = max(priority, SERVICE_WHEEL_PRIORITY)
+                completion = await self.scheduler.enqueue(message, priority, transmit)
             try:
                 await completion
             except Exception as error:
