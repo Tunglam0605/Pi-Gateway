@@ -13,7 +13,7 @@ Nền là Pi Gateway từ NAS công ty, đã tích hợp Watch CH5 và bộ đi�
 | Phần | Vai trò |
 |---|---|
 | CH7 `/run/b300/tty-laser-ota` | Nạp laser bằng SDO master có sẵn trong Main |
-| CH8 `/run/b300/tty-service` | Diagnostics và điều khiển Service của agvctl2 |
+| CH8 `/run/b300/tty-service` | Điều khiển và đọc dữ liệu độc lập với CH2 |
 | `tools/ota_session.py` | Một quyền OTA Main hoặc laser, lưu trạng thái phục hồi qua restart |
 | `tools/laser_ota/` | Chọn tất cả node online, cố định danh sách, nạp và xác minh |
 | `tools/update_integrated_pi.py` | Bổ sung trên cấu hình xe, sao lưu, cài release mới và rollback nếu kiểm chứng thất bại |
@@ -66,3 +66,26 @@ Phiên nạp dở giữ nguyên journal và quyền phục hồi. Dùng đúng f
 ## Giới hạn nghiệm thu
 
 Main hiện tại đã thử thực tế 10 laser, ảnh Optical50 114064 byte/node, 173,16 giây. Đây là bằng chứng cho engine Main đang giữ nguyên. Bộ điều phối Pi và bộ setup sạch mới phải nghiệm thu riêng với Controller còn chạy, hai yêu cầu OTA cạnh tranh và mất kết nối/restart; không suy ra chúng đã đạt chỉ từ lượt thử engine đó.
+
+### Kiểm tra thủ công B300 qua CH8 độc lập
+
+Dùng cặp Main F407 và agvctl2 hỗ trợ loại 0x1A, mở phiên 01 00 04. Chỉ thử trên bệ phù hợp. Chưa nghiệm thu phần cứng.
+
+- Pi có Gateway đang chạy và /run/b300/tty-service dùng `python3 agvctl2.pyz` hoặc `agvctl2` nếu đã cài đúng bản.
+- PC nối cổng vật lý riêng khi đã tách Pi khỏi UART Main. Kiểm tra đúng chuẩn điện của cổng, dùng 230400 8N1. Cài pyserial cho Python 3, Windows cần thêm windows-curses. Chạy `python3 agvctl2.pyz --serial /dev/ttyUSB0` trên Linux hoặc `py agvctl2.pyz --serial COM5` trên Windows. Thay tên cổng theo máy. Không mở UART đang do Gateway sử dụng.
+- Main phải ở STOP, không nâng hạ hoặc chờ nâng hạ, CH2 chưa giữ Service. Mở ứng dụng sẽ yêu cầu Service bằng CH8. Dùng một công cụ tại một thời điểm. Chọn trang 1–8, gõ lệnh rồi Enter. Esc xóa dòng, Q nhả phiên. Không lưu biên bản.
+
+| Phím | Trang | Thao tác |
+|---|---|---|
+| 1 | Main | Theo dõi nút, driver, IMU, SD, phiên bản |
+| 2 | Bánh | Chọn tốc độ bằng `speed N` với N từ 1 đến 255 rồi dùng mũi tên. Space gửi dừng. M lấy mốc xung |
+| 3 | Nâng | U nâng, J hạ theo hành trình gốc. Quan sát công tắc và cảm biến hàng |
+| 4 | Laser | `groups 63` bật cả 6 nhóm, `groups 0` tắt, `roi 1 6 2 5` chọn hàng 1–6, cột 2–5, `reset` khôi phục |
+| 5 | QR | Theo dõi mã, X, Y, góc |
+| 6 | Pin và sạc | V6 có thêm lệnh O5/O7 với xác nhận trên màn hình |
+| 7 | Đèn | `both 2` đỏ hai bên, `left 0` tắt trái, `head 1` bật đèn đầu, `tail 0` tắt đèn đuôi |
+| 8 | Loa | `track 1` phát bài 1, `track 0` dừng, `volume 30` đặt mức 30. Giá trị 255 trả đầu ra về mặc định |
+
+CANopen dùng Node-ID online trên trang 4. Ví dụ `eye 51 1` bật, `eye 51 0` tắt, `locate 51 5` nháy 5 giây. Lệnh nhóm thay thế lựa chọn riêng. Cột yêu cầu thể hiện lệnh đích. Kiểm tra thêm cờ cấu hình và phản hồi thực tế.
+
+Main giữ logic RUN, STOP, E-STOP. Điều khiển bánh chỉ khi RUN, mỗi lệnh CH8 có hiệu lực tối đa 300 ms theo bộ đếm Main. Kiểm tra riêng mất kết nối trên bệ trước khi vận hành. Quay dùng vận tốc gốc. Lệnh nâng hạ chỉ gửi lúc STOP, Q không hủy hành trình nâng hạ. O5 có thể cấp điện tiếp điểm và O7 có thể cắt nguồn xe ngay khi kích hoạt. Lệnh vào queue chưa xác nhận thao tác vật lý.
