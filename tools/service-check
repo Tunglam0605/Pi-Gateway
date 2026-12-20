@@ -1,0 +1,1418 @@
+#!/usr/bin/python3 -I
+"""Kiểm tra phần cứng CH8 qua gateway trên Pi. Hỗ trợ Main có và không có Config 17."""
+import struct
+import secrets
+import time
+
+
+# Giới hạn phần dữ liệu của ServiceTurnProtocol trên gateway, chưa gồm 18 byte khung CH8.
+MAX_PAYLOAD = 432
+READ_ONLY = 0x8000
+CHECK_ALL = 17
+KIND = 0x1A
+BAUD = 230400
+PERIOD = 0.100
+RESPONSE_TIMEOUT = 0.180
+# Thứ tự đọc lần lượt khi Main chưa hỗ trợ báo cáo gộp.
+ALL_CONFIGS = (16, 9, 8, 13, 15, 12, 10)
+READ_CONFIGS = (*ALL_CONFIGS, CHECK_ALL)
+HEADER = struct.Struct("<BHB IQ".replace(" ", ""))
+
+class ProtocolError(RuntimeError):
+    pass
+
+class Rejected(ProtocolError):
+    pass
+
+def crc8(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ (7 if crc & 0x80 else 0)) & 255
+    return crc
+
+def encode_service(session, ident, payload):
+    if not 0 < session < 2**64 or not 0 < ident <= 65535:
+        raise ValueError("Session/ID không hợp lệ")
+    if not 2 <= len(payload) <= MAX_PAYLOAD:
+        raise ValueError("Độ dài payload không hợp lệ")
+    frame = HEADER.pack(0xFD, ident, KIND, len(payload), session) + payload
+    return frame + bytes((crc8(frame), 0xFE))
+
+def decode_service(frame):
+    if not 20 <= len(frame) <= MAX_PAYLOAD + 18:
+        raise ProtocolError("Độ dài khung ngoài giới hạn CH8")
+    start, ident, kind, length, session = HEADER.unpack_from(frame)
+    if (start != 0xFD or kind != KIND or frame[-1] != 0xFE or
+        length != len(frame)-18 or crc8(frame[:-2]) != frame[-2]):
+        raise ProtocolError("Frame CH8 sai cấu trúc/CRC")
+    return session, ident, frame[16:-2]
+
+def decode_report(config, p):
+    """Giải mã đúng kích thước bản tin, không suy diễn PASS từ ACK."""
+    if len(p) < 3 or p[:2] != struct.pack("<H",config):
+        raise ProtocolError("Sai Config")
+    if p[2] == 0 and len(p)==3:
+        return None
+    if p[2]!=1 or len(p) not in {8:(43,),9:(15,),10:(131,),12:(11,27),13:(22,),15:(34,),16:(19,)}[config]:
+        raise ProtocolError("Độ dài báo cáo không đúng")
+    u = lambda off: struct.unpack_from("<I",p,off)[0]
+    if config==8:
+        return {"tick":u(3),"wheels":[dict(zip(("total","pulse","set","measured","error","result","last"),struct.unpack_from("<ihhiiBB",p,o))) for o in (7,25)]}
+    if config==9:
+        return {"tick":u(3),"sensors":p[7],"command":p[8],"state":p[9],"moving":p[10],"timeout":p[11],"fault":p[12],"up":p[13],"down":p[14]}
+    if config==10:
+        return {"tick":u(3),"protocol":p[7],"enabled":p[8],"locate":p[9],"maintenance":p[10],"groups":[tuple(p[o:o+3]) for o in range(11,29,3)],"eyes":[struct.unpack_from("<8BH",p,o) for o in range(29,129,10)],"eye_mask":struct.unpack_from("<H",p,129)[0]}
+    if config==12:
+        if bool(p[8]) != (len(p)==27):
+            raise ProtocolError("QR detect/length không khớp")
+        return {"seq":u(3),"valid":p[7],"detected":p[8],"repair":p[9],"fault":p[10],"pose":struct.unpack_from("<Ifff",p,11) if p[8] else None}
+    if config==13:
+        voltage,current,soc=struct.unpack_from("<ihH",p,3)
+        return {"voltage":voltage,"current":current,"soc":soc,"profile":p[11],"bms":p[12],"charging":p[13],"atc":p[14],"station":p[15],"contact":p[16],"protect":p[17],"done":p[18],"stage":p[19],"power_cut":p[20],"charge_relay":p[21]}
+    if config==16:
+        status,motion_locked,lift_locked,laser,pallet,protect,buttons,lift,need_charge,charging=p[3:13]
+        mapped,reasons=struct.unpack_from("<HI",p,13)
+        return dict(status=status,motion_locked=motion_locked,lift_locked=lift_locked,
+                    laser=laser,pallet=pallet,protect=protect,buttons=buttons,lift=lift,
+                    need_charge=need_charge,charging=charging,mapped=mapped,reasons=reasons)
+    return {"inputs":p[3],"profile":p[4],"qr_requested":p[5],"qr_auto":p[6],"sd_status":p[7],"imu_valid":p[11],"imu_error":p[12],"local_service":p[13],"now":u(14),"version":u(18),"imu_seq":u(26),"yaw":struct.unpack_from("<f",p,30)[0]}
+
+# Config 14 chọn chức năng. BSP trên Main xác định chân thực tế.
+POWER_CHARGE_RELAY, POWER_CUT, POWER_DRIVER = 0xA1, 0xA2, 0xA3
+POWER_ACTIONS = {
+    'r': (POWER_CHARGE_RELAY, 1, 'BẬT Cực sạc'),
+    'f': (POWER_CHARGE_RELAY, 0, 'TẮT Cực sạc'),
+    'k': (POWER_CUT, 1, 'CẮT NGUỒN MAIN'),
+    'h': (POWER_CUT, 0, 'Nhả lệnh cắt nguồn'),
+}
+
+import serial, json, sys
+
+import curses as cu
+import os, socket, signal, locale
+from contextlib import contextmanager
+
+clock = time.monotonic
+PAGES = ['Main / IMU / SD', 'Bánh xe', 'Nâng hạ', 'Đèn / Loa', 'Laser', 'QR', 'Pin / Nguồn', 'Đầu vào']
+CONFIG = [15,8,9,16,10,12,13,16]
+OUTPUTS = ['Xi nhan trái','Xi nhan phải','Đèn đầu','Đèn đuôi','Bài nhạc','Âm lượng %','Hai xi nhan']
+COLORS = ['Tắt','Trắng','Đỏ','Vàng','Xanh lá','Xanh dương','Cyan','Magenta']
+STATUS = ['RUNNING','STOP','E-STOP']
+WHEEL = ['Nghỉ','Chờ','Đạt','Mất xung','Ngược dấu','Lệch tốc độ']
+LIFT = ['Chưa thử','Đang thử','Đạt','Thiếu hành trình','Xung đột','Timeout','Lỗi']
+SIGNALS = ['Nút chạy (RUN)','Nút dừng (STOP)','Dừng khẩn','Nút nâng','Nút hạ','Lỗi driver bánh trái','Lỗi driver bánh phải','Hàng phía trước','Hàng phía sau','Hành trình trên','Hành trình dưới','Bảo vệ sạc']
+FLAGS = ['Laser báo dừng','Chờ giao lộ','Đang nâng hạ','Chờ lệnh nâng hạ','Đang sạc',
+         'Trạm yêu cầu dừng','Nâng hạ quá hạn','Chưa có lệnh di chuyển','Mất dẫn đường',
+         'Ở điểm đầu lộ trình','Mất hàng','Lỗi nâng hạ','Lỗi định vị',
+         'Quá dòng','BMS báo sạc','Chờ VDA hủy lộ trình','Chờ bánh dừng','Lỗi sạc']
+
+def label(items,i):
+    return items[i] if 0<=i<len(items) else str(i)
+
+def bit(x):
+    return 'Chưa rõ' if x==255 else ('Bật' if x else 'Tắt')
+
+OUTPUT_DEFAULTS=(255,255,255,255,0,30,255)
+def values(i):
+    return ([] if i in (4,5) else [255])+list(range([8,8,2,2,30,101,8][i]))
+
+def outname(i,v):
+    if v==255: return 'Mặc định'
+    if i in (0,1,6): return COLORS[v]
+    if i in (2,3): return bit(v)
+    if i==4: return 'Dừng' if v==0 else 'Bài '+str(v)
+    if i==5: return str(v)+'%'
+    return str(v)
+
+# Each status has both a text label and a colour, including on monochrome SSH.
+INFO,ON,WAIT,BAD,OFF=1,2,3,4,5
+def val(s,c=0): return str(s),c
+def flag(v,yes='Bật',no='Tắt',tone=ON):
+    if v==255 or v is None: return val('? Chưa rõ',WAIT)
+    return val(({BAD:'! ',WAIT:'▲ '}.get(tone,'● '))+yes,tone) if v else val('○ '+no,OFF)
+def alarm(v,yes='Có lỗi',no='Không lỗi'): return flag(v,yes,no,BAD)
+def result(names,n):
+    return val(label(names,n),OFF if n==0 else WAIT if n==1 else ON if n==2 else BAD)
+def section(title): return ('title',title)
+def table(rows,weights):
+    return [('table',rows,weights)]
+def pairs(items):
+    # Lay out neighbouring fields side by side only when both fit comfortably.
+    if screen.getmaxyx()[1]>=76 and len(items)>1:
+        return table([items[i]+(items[i+1] if i+1<len(items) else ('','')) for i in range(0,len(items),2)],[52,48,52,48])
+    return table(items,[52,48])
+def sensor(i,v):
+    if v==255: return val('? Chưa rõ',WAIT)
+    if i in (5,6): return alarm(v)
+    if i==2 or i==11: return alarm(v,'Tác động','Đã nhả')
+    if i<5: return flag(v,'Nhấn','Đã nhả')
+    if i<9: return flag(v,'Có tín hiệu','Không có')
+    return flag(v,'Tác động','Đã nhả')
+def inputs(d):
+    def cell(i):
+        v=d['buttons']&(1<<i) if i<7 else d['lift']&(1<<(i-7)) if i<11 else d['protect']
+        return (SIGNALS[i],sensor(i,v) if d['mapped']&(1<<i) else val('Không hỗ trợ',WAIT))
+    mode=val(label(STATUS,d['status']),{0:ON,1:WAIT}.get(d['status'],BAD))
+    rows=[section('MAIN  /  '+mode[0])]+pairs([('Bánh xe',flag(d['motion_locked'],'Đang khóa','Không khóa',WAIT)),('Nâng hạ',flag(d['lift_locked'],'Đang khóa','Không khóa',WAIT))])
+    rows+=[section('NÚT BẤM VÀ BỘ LÁI')]+pairs([cell(i) for i in range(7)])
+    rows+=[section('CẢM BIẾN VÀ BẢO VỆ')]+pairs([cell(i) for i in range(7,12)]+[('Lỗi chống va',alarm(d['pallet']))])
+    rows+=[section('LIÊN ĐỘNG')]+pairs([('Laser dừng',alarm(d['laser'],'Yêu cầu','Không'),),('Yêu cầu sạc',flag(d['need_charge'],'Có','Không',WAIT)),('Chu trình sạc',val('Bước '+str(d['charging']),WAIT) if d['charging'] else val('Chưa sạc',OFF))])
+    flags=[name for i,name in enumerate(FLAGS) if d['reasons']&(1<<i)]
+    if d['reasons']>>len(FLAGS): flags.append('Có cờ chưa giải mã')
+    notice=service_notice(d)
+    if notice:rows.insert(0,notice)
+    return rows+[section(f"CỜ MAIN   0x{d['reasons']:08X}"),'  /  '.join(flags) or 'Không có cờ đang bật']
+
+def laser_eyes(d):
+    for node,slot,group,online,configured,warning,quality,error,mm in d['eyes']:
+        # CANCustom chỉ có slot vật lý. Dấu S phân biệt với node CANopen.
+        if d['protocol']==2:
+            if slot==255:
+                continue
+            node='S'+str(slot)
+        yield node,slot,group,online,configured,warning,quality,error,mm
+
+def report(page,d,bench_mode=False):
+    if not d: return ['Chưa có mẫu hợp lệ. Kiểm tra cảm biến hoặc phiên CH8.']
+    if page==0:
+        rows=[section('MAIN V'+str(d['profile']))]+pairs([
+            ('Firmware',f"0x{d['version']:08X}"),('Thời gian Main',str(d['now'])+' ms'),
+            ('Mẫu IMU',d['imu_seq'] if d['imu_valid'] else val('Chưa có',WAIT)),('Góc gần nhất',("%.2f°"%d['yaw']) if d['imu_valid'] else '—'),
+            ('Mã lỗi IMU',val(d['imu_error'],BAD if d['imu_error'] else OFF)),('Service tại xe',flag(d['local_service'])),
+            ('QR yêu cầu',d['qr_requested']),('QR tự nhận',d['qr_auto'])])
+        sd=d['sd_status']
+        rows+=pairs([('SD theo Main',val(label(['Chưa rõ','Sẵn sàng','Lỗi','Đang đọc','Đang ghi'],sd),{1:ON,2:BAD}.get(sd,WAIT)))])
+        return rows+[section('NÚT BẤM VÀ BỘ LÁI')]+pairs([(n,sensor(i,d['inputs']&(1<<i))) for i,n in enumerate(SIGNALS[:7])])
+    if page==1:
+        a,b=d['wheels']
+        data=[(val('Encoder',INFO),val('TRÁI',INFO),val('PHẢI',INFO))]
+        for name,key in [('Xung/10 ms','pulse'),('Tổng xung','total'),('Đặt','set'),('Đo','measured'),('Sai số','error')]:
+            def reading(w):
+                if key in ('measured','error') and w['result']<2: return val('—',OFF)
+                return val(w[key],BAD if key=='error' and w['result']>=3 else 0)
+            data.append((name,reading(a),reading(b)))
+        for name,key in [('Kết quả','result'),('Lần trước','last')]:
+            data.append((name,result(WHEEL,a[key]),result(WHEEL,b[key])))
+        rows=[section('HAI BÁNH  /  TỐC ĐỘ mm/s')]
+        if d.get('driver',255)!=255:
+            rows+=pairs([('Nguồn driver OUT2',flag(d['driver']&1))])
+        rows+=table(data,[38,31,31])
+        if bench_mode: return rows
+        return rows+['GIÁ THỬ • Enter chạy • T đổi thời gian • SPACE dừng.',
+                     'W tiến   S lùi   A trái   D phải    +/- tốc độ    SPACE dừng bánh']
+    if page==2:
+        conflict=d['sensors']&12==12
+        rows=['XUNG ĐỘT HAI CÔNG TẮC'] if conflict else []
+        rows+=[section('CÔNG TẮC HÀNH TRÌNH')]+pairs([('Trên' if i==2 else 'Dưới',val('! Xung đột',BAD) if conflict else sensor(i+7,d['sensors']&(1<<i))) for i in (2,3)])
+        rows+=[section('CẢM BIẾN HÀNG')]+pairs([(SIGNALS[i+7],sensor(i+7,d['sensors']&(1<<i))) for i in (0,1)])
+        rows+=[section('BÀN NÂNG')]+pairs([
+            ('Lệnh motor',flag(d['moving'],'Đang cấp','Đã ngắt')),('Main báo',label(['Ở dưới','Đang hạ','Đang nâng','Ở trên'],d['state'])),
+            ('Lỗi nâng hạ',val('Xung đột CTHT' if d['fault']==1 else d['fault'],BAD) if d['fault'] else val('Không',OFF)),('Quá hạn',alarm(d['timeout'],'Có','Không')),
+            ('Main • Nâng',result(LIFT,d['up'])),('Main • Hạ',result(LIFT,d['down'])),
+            ('Lệnh',label(['Hạ','Nâng','Nâng không tải','Nghỉ'],d['command']))])
+        if bench_mode: return rows
+        return rows+['U nâng    D hạ    Chỉ khi STOP, vùng nâng trống.',
+            'Lệnh chạy cả hành trình. Dừng khẩn bằng E-STOP tại xe.']
+    if page==4:
+        def warning(x):return val(label(['Không','Chậm','Dừng'],x) if x!=255 else '—',{0:OFF,2:BAD}.get(x,WAIT))
+        eyes=list(laser_eyes(d))
+        count=sum(bool(e[3]) for e in eyes)
+        rows=[section(f"{label(['—','CANopen','CANCustom'],d['protocol'])}  /  ĐÃ NỐI {count}/{len(eyes)}"),f"Nhóm bật {d['enabled'].bit_count()}/6   Bảo trì {bit(d['maintenance'])}"]
+        wide=screen.getmaxyx()[1]>=72
+        matrix=[tuple(val(s,INFO) for s in ('Mắt','Nhóm','Kết nối','Cài đặt','mm','Báo','Mẫu','Lỗi'))]
+        for node,slot,g,on,conf,warn,q,err,mm in laser_eyes(d):
+            dist=val('—',WAIT) if mm==65535 else val(mm)
+            link=val('Đã nối',ON) if on else val('Mất',BAD)
+            cfg=val('—',OFF) if d['protocol']==2 else val('Đã đặt',ON) if conf else val('Chưa',WAIT)
+            fault=val(err,BAD if err else OFF)
+            if wide: matrix.append((node,g,link,cfg,dist,warning(warn),q,fault))
+            else:
+                rows+=[section(f'MẮT {node}  /  NHÓM {g}')]+table([('Kết nối',link,'mm',dist),('Cài đặt',cfg,'Báo',warning(warn)),('Mã mẫu',q,'Lỗi',fault)],[30,27,16,27])
+        if wide:rows+=table(matrix,[9,10,16,15,13,13,11,9])
+        return rows+[section('NHÓM LASER')]+pairs([('Nhóm '+str(i),warning(g[0])) for i,g in enumerate(d['groups'])])+['—  Chưa có mẫu tin cậy.']
+    if page==5:
+        rows=[section('ĐẦU ĐỌC QR')]+pairs([('Bản tin',d['seq']),('Khung cuối',flag(d['detected'],'Có mã','Không mã') if d['valid'] else val('Chưa có',WAIT)),('Repair',flag(d['repair'],tone=WAIT)),('Mã lỗi',val(d['fault'],BAD if d['fault'] else OFF))])
+        if d['pose']:
+            code,x,y,yaw=d['pose']
+            rows+=[section('TỌA ĐỘ QR')]+pairs([('Mã QR',code),('Góc','%.2f°'%yaw),('X','%.2f mm'%x),('Y','%.2f mm'%y)])
+        return rows
+    if page==6:
+        rows=[section('PIN V'+str(d['profile']))]
+        if d['bms']: rows+=pairs([('Điện áp',"%.3f V"%(d['voltage']/1000)),('Dòng điện',"%.2f A"%(d['current']/1000)),('Dung lượng',"%.1f %%"%(d['soc']/10))])
+        else:rows+=['Mất kết nối BMS • Không có mẫu pin mới']
+        rows+=[section('TRẠM SẠC')]+pairs([('ATC',val('Có mẫu',ON) if d['atc'] else val('Thiếu mẫu',WAIT)),('Trạm',flag(d['station'],'Đã nối','Chưa nối')),('Tiếp điểm',flag(d['contact'] if d['station'] else None)),('Bảo vệ',alarm(d['protect'],'Tác động','Đã nhả')),('Sạc',flag(d['charging'],'Đang sạc','Chưa sạc')),('Bước',d['stage'])])
+        rows+=[section('ĐẦU RA MAIN')]+pairs([('Cực sạc',flag(d['charge_relay'])),('Cắt nguồn',flag(d['power_cut'],tone=BAD))])
+        if bench_mode:return rows
+        return rows+['R bật Cực sạc   F tắt Cực sạc   K cắt nguồn   H nhả cắt nguồn   Enter xác nhận' if d['profile']==6 else 'Chỉ đọc trên phiên bản này.',
+                     'Cắt nguồn có thể làm mất kết nối với Main.']
+    if page==7:return inputs(d)
+    return []
+
+
+@contextmanager
+def connect():
+    with open('/run/b300/gateway-status.json') as f:
+        state=json.load(f)['channels']['service']
+    if state['client_connected']: raise Rejected('CH8 đang có client khác')
+    sid=secrets.randbits(64) or 1
+    ident=0
+
+    with serial.Serial('/run/b300/tty-service', BAUD, timeout=.005, write_timeout=.08, exclusive=True) as port:
+        def exchange(cfg, data=b''):
+            nonlocal ident,sid
+            # A long read-only dashboard may outlive the 16-bit request counter.
+            if ident>=60000 and cfg in (READ_ONLY | code for code in READ_CONFIGS):
+                sid=secrets.randbits(64) or 1
+                ident=0
+            ident += 1
+            key = struct.pack('<H', cfg)
+            frame = encode_service(sid, ident, key + data)
+            if port.write(frame) != len(frame):
+                raise ProtocolError('short TX')
+            end = time.monotonic() + RESPONSE_TIMEOUT
+            buf = bytearray()
+            while time.monotonic() < end:
+                buf.extend(port.read(min(512, port.in_waiting or 1)))
+                if len(buf) >= 16:
+                    size = HEADER.unpack_from(buf)[3] + 18
+                    if not 20 <= size <= MAX_PAYLOAD + 18:
+                        raise ProtocolError('size')
+                    if len(buf) >= size:
+                        session, num, reply = decode_service(buf)
+                        if (session, num, reply[:2]) != (sid, ident, key):
+                            raise ProtocolError('unexpected response')
+                        if cfg==1 and data==b'\x00':
+                            sid=secrets.randbits(64) or 1
+                            ident=0
+                        return reply
+            raise ProtocolError('timeout config %d' % cfg)
+        def request(cfg, data=b''):
+            nonlocal ident,sid
+            # Đổi mã trước một lượt đọc, không xen thêm lượt truyền ngay trước lệnh bánh.
+            if ident>=60000 and cfg in READ_CONFIGS:
+                next_sid=secrets.randbits(64) or 1
+                if next_sid==sid: next_sid=1 if sid!=1 else 2
+                reply=exchange(1,b'\x03'+struct.pack('<Q',next_sid))
+                if reply!=bytes([1,0,1]):
+                    raise ProtocolError('Main chưa hỗ trợ đổi mã phiên dài • Dừng thử')
+                sid,ident=next_sid,0
+            return exchange(cfg,data)
+        yield request
+
+def ack(req,cfg,data):
+    reply=req(cfg,data)
+    if reply==bytes([cfg,0,0]):
+        cause={1:'Phiên chưa được cấp hoặc đã hết hạn',2:'Kiểm tra RUN và quyền SERVICE',
+               3:'Kiểm tra STOP, bàn nâng và hàng đợi Main',7:'Kiểm tra giá trị đầu ra và hàng đợi Main',
+               11:'Cần Main hỗ trợ Locate CANopen và không có yêu cầu chờ',
+               14:'Kiểm tra STOP, nguồn, liên động và hàng đợi Main'}
+        raise Rejected('Main từ chối • '+cause.get(cfg,f'Config {cfg}'))
+    if reply!=bytes([cfg,0,1]): raise ProtocolError('ACK sai cấu trúc')
+
+def read(req,cfg):
+    return decode_report(cfg,req(cfg))
+
+def read_all(req, passive=False):
+    """Một gói CH8. Chỉ ACK=0 đúng cấu trúc mới cho phép dò Main cũ."""
+    cmd = CHECK_ALL | (READ_ONLY if passive else 0)
+    packet = req(cmd)
+    key = struct.pack('<H', cmd)
+    if packet == key + bytes([0]):
+        return None
+    if len(packet) < 5 or packet[:4] != key + bytes([1, 1]):
+        raise ProtocolError('Sai phiên bản hoặc mã Check All')
+    driver = packet[4]
+    if driver not in (0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 255):
+        raise ProtocolError('Sai trạng thái nguồn driver')
+    samples = {}
+    pos = 5
+    while pos < len(packet):
+        if pos + 2 > len(packet):
+            raise ProtocolError('Thiếu tiêu đề báo cáo')
+        cfg, length = packet[pos:pos+2]
+        pos += 2
+        if cfg not in ALL_CONFIGS or cfg in samples or pos + length > len(packet):
+            raise ProtocolError('Sai khối dữ liệu Check All')
+        raw = bytes([cfg, 0, int(length > 0)]) + packet[pos:pos+length]
+        samples[cfg] = decode_report(cfg, raw)
+        pos += length
+    if len(samples) != len(ALL_CONFIGS) or not all(samples[c] for c in (13, 15, 16)):
+        raise ProtocolError('Thiếu dữ liệu Main trong Check All')
+    # Mất mẫu bánh vẫn phải hiển thị lý do Main chưa trả AUTO.
+    if driver != 255 and driver & 12:
+        samples[16]['restore'] = driver
+    if samples[8] is not None:
+        samples[8]['driver'] = driver
+    return samples
+
+def require_all(req, passive=False):
+    samples = read_all(req, passive)
+    if samples is None:
+        raise Rejected('Main từ chối Check All hoặc đã nhả phiên')
+    return samples
+
+def restore_notice(samples):
+    state = (samples.get(16) or {}).get('restore', 0)
+    if state & 8:
+        action = 'O tắt' if state & 1 else 'P bật'
+        return 'GIỮ SERVICE • Kiểm tra an toàn, vào Service mục 2, '+action+' OUT2 để trả mức cũ'
+    if state & 4:
+        return 'GIỮ SERVICE • Chờ dừng ổn định để trả OUT2'
+    return ''
+
+def driver_block(samples):
+    wheels, lift, power, state = (samples[c] for c in (8,9,13,16))
+    if not wheels or not lift or power['profile'] != 6 or wheels.get('driver',255) == 255:
+        return 'Cần Main V6 hỗ trợ nguồn driver và mẫu bánh, nâng hạ mới'
+    if state['status'] != 1 or state['buttons'] & 5:
+        return 'Cần STOP, nhả RUN và E-STOP'
+    if lift['moving'] or state['charging'] or state['need_charge'] or power['charging']:
+        return 'Đang nâng hạ hoặc sạc'
+    if not (wheels['driver'] & 2) or any(w['set'] or w['pulse'] for w in wheels['wheels']):
+        return 'Chờ hai bánh dừng ổn định và Main cho phép'
+    return ''
+
+def set_driver(req, target):
+    # Luôn đọc lại sau Enter, không gửi lặp nếu thiếu phản hồi.
+    samples = require_all(req)
+    reason = driver_block(samples)
+    if reason:
+        raise Rejected(reason)
+    if (samples[8]['driver'] & 1) == target:
+        return 'OUT2 đã ở mức yêu cầu'
+    ack(req,14,bytes([POWER_DRIVER,target]))
+    for _ in range(3):
+        time.sleep(.04)
+        wheels = require_all(req)[8]
+        if wheels and wheels['driver'] != 255 and (wheels['driver'] & 1) == target:
+            return 'OUT2 đã ' + ('bật' if target else 'tắt') + ' • Mức lệnh GPIO'
+    return 'Chưa xác nhận OUT2 đổi mức • Không gửi lại tự động'
+
+@contextmanager
+def service(req):
+    release=True
+    try:
+        try: ack(req,1,b'\x05')
+        except Rejected:
+            release=False
+            raise Rejected('E bị từ chối (ACK=0) • '+entry_status(req))
+        for _ in range(5):
+            time.sleep(.08)
+            if read(req,15):
+                yield
+                return
+        raise Rejected('Main chưa cấp quyền đọc')
+    finally:
+        if release:
+            try: ack(req,1,b'\x00')
+            except Exception as exc:
+                raise ProtocolError('Chưa xác nhận nhả CH8. Kiểm tra tại xe!') from exc
+
+class WheelBlocked(Rejected):
+    pass
+
+def wheel_block(d):
+    if not d: return 'Thiếu trạng thái Main'
+    if d['status']==2 or d['buttons']&4: return 'Dừng khẩn E-STOP'
+    if d['status']!=0: return 'Main đang STOP • Bánh cần RUN tại xe'
+    reasons=[]
+    if d['buttons']&2: reasons.append('Nút STOP')
+    if d['buttons']&32: reasons.append('Lỗi driver bánh trái')
+    if d['buttons']&64: reasons.append('Lỗi driver bánh phải')
+    if d['laser']: reasons.append('Laser báo dừng')
+    if d['pallet']: reasons.append('Chống va')
+    if d['need_charge'] or d['charging']: reasons.append('Sạc')
+    if d['motion_locked'] and not reasons:
+        reasons.extend(text for i,text in enumerate(FLAGS) if d.get('reasons',0)&(1<<i))
+        if not reasons: reasons.append('Main khóa bánh • Xem mục 8')
+    return ' / '.join(reasons)
+
+# Một lượt thử trên giá. Không thay đổi thời hạn lệnh bánh của STM32.
+RUN_TIMES=(0,10,30,60)
+RUN_SECONDS=0    # Duy trì khi còn giám sát SSH, phản hồi bánh và quyền SERVICE.
+
+def duration(seconds):
+    return f'{seconds}s' if seconds else 'LIÊN TỤC'
+MAX_GAP=.275
+
+class EndRun(Exception):
+    pass
+
+def output_rows(out,opts):
+    return [f"{'>' if i==out else ' '} {n:16} {outname(i,opts[i])}" for i,n in enumerate(OUTPUTS)]
+
+def edit_output(out,opts,k):
+    if k in (cu.KEY_UP,cu.KEY_DOWN):
+        return (out+(1 if k==cu.KEY_DOWN else -1))%len(OUTPUTS)
+    if k in (43,45):
+        delta=1 if k==43 else -1
+        vals=values(out)
+        if out in (4,5):
+            opts[out]=max(0,min(vals[-1],opts[out]+delta))
+        else:
+            opts[out]=vals[(vals.index(opts[out])+delta)%len(vals)]
+    if k==109: opts[out]=OUTPUT_DEFAULTS[out]
+    return out
+
+def check_input(handle=None):
+    # Đọc hết phím đang chờ trước khi gửi. Không bỏ qua Space nằm sau phím chuyển trang.
+    for _ in range(32):
+        k=screen.getch()
+        if k==-1: return
+        if k in (81,113,88,120): raise KeyboardInterrupt
+        if handle is None: raise EndRun('Dừng theo phím hoặc đổi kích thước')
+        handle(k)
+    raise EndRun('Quá nhiều phím chờ')
+
+def terminal_reply(handle=None, control=False):
+    # Hỏi vị trí con trỏ qua chính PTY. Không tiếp tục chỉ vì tiến trình SSH còn sống.
+    import re
+    os.write(sys.stdout.fileno(),b'\x1b[6n')
+    end=clock()+.15
+    buf=bytearray()
+    while clock()<end:
+        k=screen.getch()
+        if k==-1:
+            time.sleep(.003)
+            continue
+        if not control and k in (81,113,88,120): raise KeyboardInterrupt
+        if not buf and k!=27 and handle is not None:
+            handle(k)
+            continue
+        if k>255 or (not buf and k!=27): raise EndRun('Đã nhận phím dừng')
+        buf.append(k)
+        if re.fullmatch(rb'\x1b\[[0-9]{1,4};[0-9]{1,4}R',buf):
+            return
+        if len(buf)>12 or k not in b'\x1b[0123456789;':
+            raise EndRun('Đã nhận phím dừng')
+    raise Rejected('SSH không trả lời trong 150 ms • Dừng gia hạn CH8')
+
+def supervise():
+    # Chỉ trả lại một phím cho vòng hiện tại, không xếp sẵn chuỗi lệnh điều khiển.
+    keys=[]
+    def capture(k):
+        if keys: raise EndRun('Nhiều phím trong khi kiểm tra SSH')
+        keys.append(k)
+    screen.timeout(0)
+    try:
+        terminal_reply(capture,control=True)
+    except EndRun as exc:
+        raise Rejected(str(exc)+' • Dừng gia hạn CH8') from exc
+    finally:
+        screen.timeout(35)
+    if keys: cu.ungetch(keys[0])
+
+def check_wheels(wheels):
+    if not wheels: raise EndRun('Mất mẫu encoder')
+    driver=wheels.get('driver',255)
+    if driver!=255 and (driver&12 or not driver&1): raise EndRun('Kiểm tra nguồn OUT2')
+    for side,w in zip(('trái','phải'),wheels['wheels']):
+        if w['result'] in (3,4,5):
+            raise EndRun(f"Bánh {side} • {WHEEL[w['result']]}")
+
+def run_wheels(req,data,title,grouped=False,seconds=RUN_SECONDS,opts=None,out=0):
+    global scroll,follow_output
+    if seconds not in RUN_TIMES: raise Rejected('Thời gian thử không hợp lệ')
+    if opts is None: opts=list(OUTPUT_DEFAULTS)
+    page=1
+    selected=False
+    output=None
+    note=''
+    def handle(k):
+        nonlocal page,out,selected,output,note
+        global scroll,follow_output
+        if k in (81,113,88,120): raise KeyboardInterrupt
+        if k==32: raise EndRun('Đã nhấn Space')
+        if not grouped or not 0<=k<128: raise EndRun('Dừng theo phím hoặc đổi kích thước')
+        ch=chr(k).lower()
+        if ch in '12345678c':
+            page=ALL_PAGE if ch=='c' else int(ch)-1
+            scroll=0
+            follow_output=selected=False
+            output=None
+            note=''
+        elif k in (48,57) and scroll_key(k):
+            follow_output=False
+        elif page==3 and ch in 'jk+-m':
+            out=edit_output(out,opts,{'j':cu.KEY_DOWN,'k':cu.KEY_UP}.get(ch,ord(ch)))
+            follow_output=selected=True
+            output=None
+            note=OUTPUTS[out]+' • '+outname(out,opts[out])
+        elif page==3 and k in ENTER_KEYS:
+            if selected:
+                output=bytes([out,opts[out]])
+                selected=False
+        else:
+            raise EndRun('Dừng trước khi đổi bài thử')
+
+    screen.keypad(False)
+    screen.timeout(0)
+    scroll=0
+    sent=False
+    previous=None
+    report_data=None
+    reason='Chưa đủ mẫu hai bánh'
+    # Config 8 luôn gửi bánh trái trước, bánh phải sau.
+    signs={b'F':(1,1),b'B':(-1,-1),b'L':(-1,1),b'R':(1,-1)}[data[:1]]
+    tick=None
+    totals=None
+    last_motion=[0.,0.]
+    applied=False
+    passed=False
+    def observe(sample):
+        nonlocal tick,totals,applied,passed
+        check_wheels(sample)
+        current=sample['tick']
+        if tick is not None and not 0<((current-tick)&0xffffffff)<0x80000000:
+            raise EndRun('Mẫu encoder không cập nhật')
+        tick=current
+        before=totals
+        totals=[w['total'] for w in sample['wheels']]
+        if not sent:return
+        elapsed=clock()-first_send
+        if before is not None:
+            for i,sign in enumerate(signs):
+                delta=((totals[i]-before[i]+0x80000000)&0xffffffff)-0x80000000
+                if delta*sign>0:last_motion[i]=elapsed
+        if elapsed>=1.2 and elapsed-min(last_motion)>.65:
+            raise EndRun('Thiếu xung mới ở một hoặc cả hai bánh')
+        wheels=sample['wheels']
+        if not all(w['set']*sign>0 for w,sign in zip(wheels,signs)):
+            if applied or elapsed>=.5:raise EndRun('Chưa chạy hoặc mất lệnh đặt đúng chiều')
+            return
+        applied=True
+        valid=all(w['result']==2 and w['measured']*sign>0 for w,sign in zip(wheels,signs))
+        if not valid and (passed or elapsed>=1.2):
+            raise EndRun('Chưa đủ phản hồi đúng chiều từ hai bánh')
+        if valid and elapsed>=.5 and min(last_motion)>0:passed=True
+    started_run=clock()
+    deadline=started_run+seconds if seconds else float("inf")
+    try:
+        while clock()<deadline:
+            if grouped:
+                h,w=screen.getmaxyx()
+                if h<12 or w<30: raise EndRun('Màn hình quá nhỏ')
+            check_input(handle)
+            started=clock()
+            samples=require_all(req) if grouped else None
+            lock=wheel_block(samples[16] if grouped else read(req,16))
+            if lock: raise EndRun(lock)
+            if grouped:
+                report_data=samples[8]
+                observe(report_data)
+            check_input(handle)
+            if grouped: terminal_reply(handle)
+            else: terminal_reply()
+            check_input(handle)
+            now=clock()
+            if now>=deadline: break
+            if now-started>.21 or (previous is not None and now-previous>=MAX_GAP):
+                raise EndRun('Nhịp phản hồi chậm')
+            previous=now
+            if not sent:first_send=now
+            sent=True
+            ack(req,2,data)
+            check_input(handle)
+            if clock()>=deadline: break
+            if not grouped:
+                report_data=read(req,8)
+                observe(report_data)
+            if output is not None:
+                # Chỉ Config 7 được phép xen giữa các lệnh chạy. Không tự gửi lại khi lỗi.
+                ack(req,7,output)
+                output=None
+                note='Main đã nhận • '+OUTPUTS[out]
+                check_input(handle)
+            remaining=deadline-clock()
+            if remaining<=0: break
+            if page==ALL_PAGE: rows=overview_rows(samples)
+            elif page==3: rows=output_rows(out,opts)+['J/K chọn • +/- đổi • M mặc định • Enter gửi']
+            elif page==1: rows=[title]+report(1,report_data,True)
+            else: rows=report(page,samples[CONFIG[page]],True)
+            hint='1–8 xem  C tổng  9/0 cuộn' if grouped else 'Phím bất kỳ dừng'
+            if page==3: hint=note or 'J/K chọn  +/- đổi  Enter gửi'
+            timer=f'còn {remaining:.1f}s' if seconds else f'đã chạy {int(clock()-started_run)}s'
+            prompt=f'BÁNH {timer} • SPACE DỪNG\n{hint}'
+            draw(page,True,rows,'',prompt,int((clock()-started)*1000))
+            while clock()<min(deadline,previous+.085):
+                check_input(handle)
+                time.sleep(.004)
+        if passed:reason=f'Đạt phản hồi hai bánh • {seconds} giây'
+    except EndRun as exc:
+        reason=str(exc)
+    finally:
+        try:
+            if sent: ack(req,2,b'N\0')
+        finally:
+            screen.keypad(True)
+            screen.timeout(35)
+            follow_output=False
+            scroll=0
+            cu.flushinp()
+    return report_data,('Main nhận lệnh dừng • ' if sent else 'Chưa chạy • ')+reason
+
+def lift_block(d,lift):
+    if not d or not lift:return 'Thiếu dữ liệu Main hoặc bàn nâng'
+    if d['status']==2 or d['buttons']&4:return 'E-STOP đang tác động'
+    if d['status']!=1:return 'Nâng hạ cần STOP tại xe'
+    if d['reasons'] & (3<<15):return 'Chờ hủy lộ trình và xác nhận bánh dừng'
+    if d['reasons'] & (1<<14):return 'BMS báo đang sạc'
+    if d['charging'] or d['need_charge']:return 'Đang sạc hoặc cần sạc'
+    if lift['fault'] or lift['timeout']:return 'Lỗi hoặc quá hạn nâng hạ'
+    if lift['sensors']&12==12:return 'Xung đột hai công tắc'
+    if lift['moving']:return 'Main đang cấp lệnh nâng hạ'
+    # Main handles the latched post-ESTOP flag on a fresh ServiceLiftCmd.
+    # Never replay a previous command or send RUN to clear the latch.
+    if d['lift_locked']:
+        if d['lift_locked']!=1 or lift['command']!=3:return 'Còn lệnh nâng hạ hoặc trạng thái chưa rõ'
+        if d['buttons']&0x19:return 'Nút RUN, nâng hoặc hạ đang nhấn'
+        if d['pallet']:return 'Chống va đang báo lỗi'
+        if d['laser']:return 'Laser yêu cầu dừng'
+        # Config 16 bits 2–6 and 11: lift, pending lift, charge, ATC stop, timeout, lift error.
+        if d['reasons'] & 0x87c:return 'Main báo liên động nâng hạ hoặc sạc'
+        if (d['mapped'] & 0x604)!=0x604 or (d['lift']^lift['sensors'])&12:return 'Kiểm tra tín hiệu công tắc'
+    return ''
+
+def lift_feedback(request,lift,state,blocked,now):
+    direction,until,old_tick=request
+    if state['status']==2 or state['buttons']&4:
+        return None,'Dừng • E-STOP đang tác động'
+    if lift:
+        if lift['fault'] or lift['timeout'] or lift['sensors']&12==12:
+            return None,'Dừng • Kiểm tra lỗi và hành trình nâng hạ'
+        if 0<((lift['tick']-old_tick)&0xffffffff)<0x80000000:
+            if lift['sensors'] & (8 if direction==1 else 4):
+                return None,'Công tắc đích đang tác động'
+            if lift['moving'] and lift['command']==(0 if direction==1 else 2):
+                return None,'Main đang cấp lệnh • Kiểm tra chuyển động thực'
+    if now>=until:
+        return None,'Chưa thấy lệnh chạy • '+(blocked or 'Kiểm tra liên động và thời gian chờ đổi chiều')
+    return request,'Đã xếp hàng • Chờ Main cấp lệnh'
+
+def power_feedback(request,power,now):
+    function,target,until=request
+    relay=function==POWER_CHARGE_RELAY
+    name='Cực sạc' if relay else 'Cắt nguồn'
+    if power and power['charge_relay' if relay else 'power_cut']==target:
+        return None,name+' • GPIO đang '+('bật' if target else 'tắt')+' • Kiểm tra điện áp thực'
+    if now>=until:
+        return None,name+' • Chưa xác nhận GPIO • Không gửi lại tự động'
+    return request,name+' • Đã xếp hàng • Chờ mức GPIO'
+
+def perform(req,cfg,data,lift_latch=None,grouped=False):
+    # Đọc lại liên động ngay khi xác nhận, không dùng mẫu cũ trên màn hình.
+    checks = require_all(req) if grouped and cfg in (3,14) else {}
+    d = checks[16] if checks else read(req,16)
+    if not d or d['status'] not in (0,1) or d['buttons']&4:
+        raise Rejected('Thiếu dữ liệu hoặc E-STOP')
+    if cfg not in (3,7,14):
+        raise ProtocolError('Mã lệnh không thuộc nhóm điều khiển này')
+    if cfg in (3,14):
+        lift = checks[9] if checks else read(req,9)
+    if cfg==3:
+        if data not in (bytes([1]),bytes([2])):raise Rejected('Sai lệnh nâng hạ')
+        reason=lift_block(d,lift)
+        if reason:raise Rejected('Chưa gửi • '+reason)
+        if d['lift_locked'] and d['lift_locked']!=lift_latch:
+            raise Rejected('Cờ khóa vừa thay đổi • Chọn lại lệnh')
+    if cfg==14:
+        if len(data)!=2 or data[0] not in (POWER_CHARGE_RELAY,POWER_CUT) or data[1]>1:
+            raise Rejected('Sai chức năng nguồn')
+        if data[1] and (d['status']!=1 or not lift or lift['moving'] or d['charging'] or d['need_charge']):
+            if d['status']!=1:raise Rejected('Thử nguồn cần STOP')
+            if not lift:raise Rejected('Thiếu mẫu bàn nâng')
+            if lift['moving']:raise Rejected('Bàn nâng đang chạy')
+            raise Rejected('Đang sạc hoặc có yêu cầu sạc')
+        power=checks[13] if checks else read(req,13)
+        if not power or power['profile']!=6:
+            raise Rejected('Cần dữ liệu nguồn của Main V6')
+        if data[1] and power['charging']: raise Rejected('BMS báo đang sạc')
+        if data[1] and data[0]==POWER_CHARGE_RELAY:
+            if not power['bms']: raise Rejected('Cực sạc cần kết nối BMS')
+            if power['protect']!=0: raise Rejected('Kiểm tra bảo vệ cực sạc IN5')
+            if power['power_cut']: raise Rejected('Đang có lệnh cắt nguồn')
+        if data[1] and data[0]==POWER_CUT and power['charge_relay']:
+            raise Rejected('Cần nhả cực sạc trước khi cắt nguồn')
+    ack(req,cfg,data)
+
+import textwrap
+scroll=0
+view=None
+step=1
+
+def scroll_key(k):
+    global scroll
+    if k in (48,57,cu.KEY_NPAGE,cu.KEY_PPAGE):
+        scroll=max(0,scroll+(step if k in (48,cu.KEY_NPAGE) else -step))
+        return True
+    return False
+
+def wrap(s,n):return textwrap.wrap(str(s),max(1,n),break_on_hyphens=False) or ['']
+def tone_for(s):
+        if any(t in s for t in ('CẢNH BÁO','GIỮ SERVICE','KHÓA BÁNH','XUNG ĐỘT','E-STOP •','Mất kết nối','TỪ CHỐI','từ chối','ACK=0','Đang khóa','Lỗi nâng','E-STOP hoặc','MAIN E-STOP','Mất quyền','báo sai lệch')):return BAD
+        if any(t in s for t in ('CHƯA GỬI','CHỜ','CHỈ DÙNG','Chưa có mẫu','ĐANG THỬ','Đang chạy','Chưa gửi','MAIN STOP')):return WAIT
+        return INFO if s.isupper() or s.startswith('>') else 0
+
+def layout(rows,inner,page,active,prompt=None):
+    lines=[]
+    def add(parts,selected=False):
+        lines.append((parts,selected))
+    for row in rows:
+        if isinstance(row,str):
+            if prompt and row==prompt:continue
+            if row.startswith(('> ','  ')) and page==3 and active is True and len(row)>=19 and row[2:18].strip() in OUTPUTS:
+                sel=row.startswith('>')
+                v=row[19:].strip()
+                tone=INFO if sel else OFF if v in ('Tắt','Mặc định','Dừng','0%') else ON
+                split=min(18,inner-11)
+                add([(row[:split].ljust(split),tone,True),('│',INFO,False),(v.center(inner-split-1),tone,True)],sel)
+                continue
+            for s in wrap(row,inner-2):
+                add([(' '+s,tone_for(row),row.isupper() or row.startswith('MAIN '))])
+        elif row[0]=='title':
+            title=row[1]
+            for s in wrap(title,inner-2):
+                add([((' '+s+' ').center(inner,'─'),BAD if 'E-STOP' in title else WAIT if 'STOP' in title else INFO,True)])
+        else:
+            _,data,weights=row
+            room=inner-len(weights)+1
+            cuts=[round(room*sum(weights[:i])/sum(weights)) for i in range(len(weights)+1)]
+            widths=[b-a for a,b in zip(cuts,cuts[1:])]
+            for record in data:
+                cells=[]
+                for j,(v,n) in enumerate(zip(record,widths)):
+                    s,c=v if isinstance(v,tuple) else val(v)
+                    pad=1 if len(s)<=n-2 else 0
+                    cells.append((wrap(s,n-2*pad),c,pad))
+                for k in range(max(len(cell[0]) for cell in cells)):
+                    parts=[]
+                    for j,((ss,c,pad),n) in enumerate(zip(cells,widths)):
+                        if j:parts.append(('│',INFO,False))
+                        s=ss[k] if k<len(ss) else ''
+                        txt=(' '*pad+s).ljust(n) if j==0 or (weights==[52,48,52,48] and j==2) else s.center(n)
+                        parts.append((txt,c,c==INFO))
+                    add(parts)
+    return lines
+
+ALL_PAGE=8
+
+def overview_rows(samples,skip=None):
+    rows=[]
+    def group(name,cfg):
+        rows.append(section(name))
+        d=samples.get(cfg)
+        if not d:rows.append('Chưa có mẫu' if cfg in samples else 'Đang đọc…')
+        return d
+    d=group('ĐẦU VÀO',16) if skip!=7 else None
+    if d:
+        rows.pop()
+        rows+=inputs(d)
+    for name,cfg,page in [('NÂNG HẠ',9,2),('BÁNH XE',8,1),('PIN VÀ NGUỒN',13,6),('MAIN / IMU / SD',15,0),('QR',12,5),('LASER',10,4)]:
+        if page==skip:continue
+        d=group(name,cfg)
+        if not d:continue
+        part=report(page,d,True)
+        if cfg==9 and samples.get(16):
+            # Keep the conflict warning, avoid duplicating the four sensors.
+            part=[r for r in part[:1] if isinstance(r,str)]+part[part.index(section('BÀN NÂNG')):]
+        if cfg==15 and samples.get(16):
+            # Buttons already shown in the input section.
+            part=part[:part.index(section('NÚT BẤM VÀ BỘ LÁI'))]
+        if cfg==10 and screen.getmaxyx()[1]<72:
+            part=part[:2]
+            data=[tuple(val(s,INFO) for s in ('Mắt','Nhóm','Nối','mm','Báo'))]
+            for node,slot,g,on,conf,warn,q,err,mm in laser_eyes(d):
+                warning=val(label(['—','Chậm','Dừng'],warn) if warn!=255 else '?',{0:OFF,2:BAD}.get(warn,WAIT))
+                data.append((node,g,val('Có',ON) if on else val('Mất',BAD),mm if mm!=65535 else '—',warning))
+            part+=table(data,[17,19,18,23,23])
+            detail=[tuple(val(s,INFO) for s in ('Mắt','Cài đặt','Mẫu','Lỗi'))]
+            for node,slot,g,on,conf,warn,q,err,mm in laser_eyes(d):
+                detail.append((node,val('—',OFF) if d['protocol']==2 else val('Đã đặt',ON) if conf else val('Chưa',WAIT),q,val(err,BAD if err else OFF)))
+            part+=table(detail,[20,36,22,22])
+            part+=[section('NHÓM LASER')]+pairs([('Nhóm '+str(i),val(label(['Không','Chậm','Dừng'],g[0]) if g[0]!=255 else '?',{0:OFF,2:BAD}.get(g[0],WAIT))) for i,g in enumerate(d['groups'])])
+        if part and isinstance(part[0],tuple) and part[0][0]=='title':rows.pop()
+        rows+=part
+    if skip!=3:rows+=[section('ĐÈN / LOA'),'Main không phản hồi trạng thái thực tế. Kiểm tra tại xe ở mục 4.']
+    return rows
+
+@contextmanager
+def wheel_events():
+    up=getattr(cu,'BUTTON4_PRESSED',0)
+    down=getattr(cu,'BUTTON5_PRESSED',0)
+    previous=None
+    try:
+        if up and down:
+            try:_,previous=cu.mousemask(up|down)
+            except cu.error:pass
+        yield up,down
+    finally:
+        if previous is not None:cu.mousemask(previous)
+
+def all_scroll(k,up,down):
+    global scroll
+    if k==cu.KEY_MOUSE:
+        try:buttons=cu.getmouse()[4]
+        except cu.error:return True
+        if buttons&up:scroll=max(0,scroll-3)
+        elif buttons&down:scroll+=3
+    elif k==cu.KEY_UP:scroll=max(0,scroll-1)
+    elif k==cu.KEY_DOWN:scroll+=1
+    elif k==cu.KEY_HOME:scroll=0
+    elif k==cu.KEY_END:scroll=100000
+    else:return False
+    return True
+
+def live_overview(req,focus,msg):
+    global scroll
+    samples=read_all(req,True)
+    grouped=samples is not None
+    if not grouped:
+        samples={}
+    index=0
+    due=clock()+(.20 if grouped else 0)
+    with wheel_events() as (up,down):
+        while True:
+            if clock()>=due:
+                if grouped:
+                    samples=require_all(req,True)
+                    due=clock()+.20
+                else:
+                    cfg=ALL_CONFIGS[index]
+                    samples[cfg]=bench_read(req,cfg)
+                    index=(index+1)%len(ALL_CONFIGS)
+                    due=clock()+PERIOD
+            if focus==3:
+                rows=[section('ĐÈN / LOA'),'E rồi Enter để vào điều khiển. Kiểm tra đèn và loa tại xe.']
+            else:
+                cfg=CONFIG[focus]
+                rows=report(focus,samples[cfg],True) if samples.get(cfg) else [section(PAGES[focus].upper()),'Chưa có mẫu' if cfg in samples else 'Đang đọc…']
+            title=f'{focus+1}  {PAGES[focus]}'
+            if rows and isinstance(rows[0],tuple) and rows[0][0]=='title':
+                rows[0]=section(f'{focus+1}  {rows[0][1]}')
+            else:
+                rows.insert(0,section(title))
+            notice=restore_notice(samples)
+            if notice:
+                rows.insert(0,notice)
+            draw(ALL_PAGE,'bench',rows+overview_rows(samples,focus),msg)
+            screen.timeout(max(1,int(1000*(due-clock()))))
+            k=screen.getch()
+            if k==-1:continue
+            if k in (69,101) and screen.getmaxyx()[0]>=12 and screen.getmaxyx()[1]>=30:return 'e',focus,grouped
+            if k in (81,113):return 'q',focus,grouped
+            if 49<=k<=56:
+                msg=""
+                focus=k-49
+                scroll=0
+                if not grouped:
+                    index=ALL_CONFIGS.index(CONFIG[focus])
+                    due=0
+                continue
+            if scroll_key(k) or all_scroll(k,up,down):continue
+            if k in (65,97):scroll=0
+            elif k in (75,107):scroll=max(0,scroll-1)
+            elif k in (74,106):scroll+=1
+
+
+palette=False
+def draw(page,active,rows,msg,prompt='',age=0):
+    global view,scroll,step
+    h,w=screen.getmaxyx()
+    width=min(w-1,115)
+    left=max(0,(w-width)//2)
+    inner=width-2
+    screen.erase()
+    def paint(y,x,s,tone=0,bold=False,reverse=False):
+        if not 0<=y<h or x>=width:return
+        attr=cu.color_pair(tone) if palette and tone else 0
+        if bold or tone in (ON,BAD,WAIT):attr|=cu.A_BOLD
+        if reverse:attr|=cu.A_REVERSE
+        try:screen.addnstr(y,left+x,s,width-x,attr)
+        except cu.error:pass
+    if h<12 or w<30:
+        paint(0,0,'Cần 30 cột × 12 dòng',WAIT)
+        paint(1,0,'Q thoát',INFO)
+        screen.refresh()
+        return
+    bench_mode=active=='bench'
+    confirm=not active and bool(prompt)
+    compact=w<76 or h<23
+    state=(page,active,confirm,h,w)
+    if view!=state:scroll=0;view=state
+    mode='CHỈ ĐỌC' if bench_mode else 'SERVICE' if active else 'XÁC NHẬN'
+    total=page==ALL_PAGE
+    title='CHECK ALL' if total else f'{page+1} {PAGES[page]}'
+    host=socket.gethostname()
+    if compact or total:
+        header=mode+'  '+title
+        if len(header)>inner:header=mode+' '+title.replace(' / ','/')
+        if len(header)+len(host)+3<=inner:header=host+'   '+header
+        if total and len(header)+11<=inner:header+='   '+time.strftime('%H:%M:%S')
+        start=2
+        if confirm and isinstance(rows[0],str) and 'CHỜ' in rows[0]:
+            rows=['DỪNG XE VÀ BÀN NÂNG','HỦY LỘ TRÌNH TRÊN MAIN','Yêu cầu dừng sạc.','Giám sát tại xe.',rows[-1]]
+            msg=''
+            prompt='Enter xác nhận • Q thoát'
+    else:
+        header=f'CH8    {host}    /    {mode}    '+time.strftime('%H:%M:%S')+(f'    {age} ms' if active is True else '')
+        start=4
+        for i,n in enumerate(PAGES):
+            a=i%4*width//4;b=(i%4+1)*width//4
+            txt=f'{i+1} {n}'
+            if len(txt)>b-a:txt=txt.replace(' / ','/')
+            paint(1+i//4,a,txt.center(b-a)[:b-a],INFO,True,i==page)
+    if total and h>=17:
+        quick='2 Bánh  3 Nâng  4 Đèn  7 Pin' if width<72 else '1 Main  2 Bánh  3 Nâng  4 Đèn/Loa  5 Laser  6 QR  7 Pin  8 Đầu vào'
+        paint(1,0,quick.center(width),INFO,True)
+        start+=1
+    paint(0,0,header.center(width),WAIT if active is True else INFO,True,True)
+    lines=layout(rows,inner,page,active,prompt)
+    if prompt:
+        footer=[(s,WAIT) for line in prompt.splitlines() for s in wrap(line,width)]
+    elif bench_mode:
+        footer=[(s,tone_for(msg) or WAIT) for s in wrap(msg,width)] if msg else []
+        footer+=[('Giữ Service • Xem OUT2' if any(isinstance(r,str) and r.startswith('GIỮ SERVICE') for r in rows) else 'VDA vẫn có thể điều khiển xe',WAIT),
+                 ('1–8 mục  E thử  9/0 cuộn  Q' if compact else '1–8 chọn mục   E thử   ↑↓ dòng   9/0 trang   A lên đầu   Q thoát',INFO)]
+    else:
+        footer=[(s,tone_for(msg) or WAIT) for s in wrap(msg,width)] if msg else []
+        footer+=[('Dừng khẩn tại xe • E-STOP',BAD),
+                 ('1–8 mục  X về ALL  Q thoát' if compact else '1–8 đổi mục   9/0 cuộn   X nhả quyền về Check All   Q thoát',INFO)]
+    legend=[('● Tác động / Đạt',ON),('○ Nhả / Tắt',OFF),('▲ Chờ / Chú ý',WAIT),('! Lỗi / Nguy hiểm',BAD)]
+    if width<68:legend=[('● Bật',ON),('○ Tắt',OFF),('▲ Chờ',WAIT),('! Lỗi',BAD)]
+    show_key=not prompt or bench_mode
+    if len(footer)>h-start-4:footer=footer[:max(1,h-start-5)]+footer[-1:]
+    pos=h-len(footer)-1-int(show_key)
+    count=max(1,pos-start)
+    step=max(1,count-1)
+    scroll=min(scroll,max(0,len(lines)-count))
+    if page==3 and active is True and follow_output:
+        idx=next((i for i,(_,sel) in enumerate(lines) if sel),None)
+        if idx is not None and not scroll<=idx<scroll+count:
+            scroll=min(max(0,len(lines)-count),max(0,idx-count//2))
+    paint(start-1,0,'┌'+'─'*inner+'┐',INFO)
+    for y in range(start,pos):
+        paint(y,0,'│',INFO)
+        i=scroll+y-start
+        if i<len(lines):
+            parts,sel=lines[i]
+            x=1
+            for s,c,bold in parts:
+                if x>=width-1:break
+                paint(y,x,s[:width-1-x],c,bold,sel)
+                x+=len(s)
+        paint(y,width-1,'│',INFO)
+    bar=f' 9↑ 0↓  {scroll+1}–{min(scroll+count,len(lines))}/{len(lines)} ' if len(lines)>count else ''
+    paint(pos,0,'└'+bar.center(inner,'─')+'┘',INFO)
+    if show_key:
+        gap=max(1,(width-sum(len(s) for s,c in legend))//5)
+        x=(width-sum(len(s) for s,c in legend)-3*gap)//2
+        for s,c in legend:
+            paint(pos+1,x,s,c,True)
+            x+=len(s)+gap
+    for i,(s,c) in enumerate(footer):
+        paint(h-len(footer)+i,0,s.center(width),c,True,bool(prompt and not bench_mode))
+    screen.refresh()
+
+
+follow_output=False
+ENTER_KEYS=(10,13,cu.KEY_ENTER)
+
+# Locate chỉ nhận diện vị trí. Không ghi cấu hình hay thay đổi vùng bảo vệ.
+LASER_GROUPS=('Trước','Sau','Hai bên trước','Hai bên sau','Quay phải','Quay trái')
+
+def locate_nodes(d):
+    if not d or d['protocol']!=1:return []
+    return [e for e in d['eyes'] if 1<=e[0]<=127]
+
+def locate(req,target):
+    d=read(req,10)
+    if not d or d['protocol']!=1: raise Rejected('Locate chỉ hỗ trợ CANopen')
+    if d['maintenance']: raise Rejected('Bus laser đang bảo trì')
+    if target and not any(e[0]==target and e[3] for e in locate_nodes(d)):
+        raise Rejected(f'Node {target} mất kết nối hoặc vừa đổi vị trí')
+    ack(req,11,bytes([target,5 if target else 0]))
+    return 'Đã xếp hàng • Chờ Task SSH gửi Locate'
+
+def loop(req,page,grouped):
+    global follow_output,scroll
+    samples={}
+    driver_due=0
+    driver=255
+    follow_output=False
+    speed=5
+    seconds=RUN_SECONDS
+    eye_index=0
+    locate_wait=None
+    out=0
+    opts=list(OUTPUT_DEFAULTS)
+    output_selected=False
+    pending=None
+    msg='Đã vào CH8 • Xem lỗi ở mục 8 • Tự nhả sau 120s chờ'
+    last=clock()
+    poll=probe=0
+    lift_wait=power_wait=None
+    sample=None
+    lock_due=0
+    while True:
+        now=clock()
+        if now>=probe:
+            supervise()
+            now=clock()
+            probe=now+.15
+        if now-last>=120: return 'x',page
+        h,w=screen.getmaxyx()
+        if h<12 or w<30: return 'x',page
+        if now>=poll:
+            last_request=clock()
+            # Mỗi mục chỉ đọc bản tin riêng. OUT2 nằm trong Config 17, cập nhật mỗi giây ở mục bánh.
+            if grouped and page==1 and now>=driver_due:
+                samples=require_all(req)
+                driver=samples[8]['driver'] if samples[8] else 255
+                driver_due=now+1
+                lock_due=now+.25
+            else:
+                cfg=CONFIG[page]
+                if cfg!=16 and now>=lock_due:
+                    samples[16]=read(req,16)
+                    if not samples[16]: raise Rejected('Mất quyền hoặc thiếu dữ liệu Main')
+                    lock_due=clock()+.25
+                samples[cfg]=read(req,cfg)
+                if not samples[cfg]:
+                    if cfg in (15,16): raise Rejected('Mất quyền hoặc thiếu dữ liệu Main')
+                    ack(req,1,bytes([2]))
+                if page==1 and grouped and samples[8]:
+                    samples[8]['driver']=driver
+            received=clock()
+            poll=now+PERIOD
+            d=samples[CONFIG[page]]
+            if not d:pending=None
+            if page in (1,2,3):
+                interlock=samples.get(16)
+                if not interlock:raise Rejected('Mất quyền hoặc thiếu dữ liệu Main')
+                status=label(STATUS,interlock['status'])
+                blocked=wheel_block(interlock) if page==1 else ''
+                if page==1 and d and driver in (8,9,10,11):
+                    blocked='Cần trả OUT2 • '+('O tắt' if driver&1 else 'P bật')
+                elif page==1 and d and d.get('driver',255) in (0,2,4,5):
+                    blocked='Nguồn driver đang tắt'
+                if page==3 and (interlock['status'] not in (0,1) or interlock['buttons']&4):
+                    blocked='E-STOP hoặc trạng thái không rõ'
+                if pending and pending[0]==14 and page==1:
+                    reason=driver_block(samples)
+                else:
+                    reason=blocked
+                if reason and pending:
+                    pending=None
+                    msg='Đã hủy trước khi gửi • '+reason
+        if page==2:
+            blocked=lift_block(interlock,d)
+            if lift_wait:
+                lift_wait,msg=lift_feedback(lift_wait,d,interlock,blocked,clock())
+            if pending and pending[0]==3 and interlock['lift_locked'] and interlock['lift_locked']!=pending[5]:
+                blocked='Trạng thái khóa thay đổi'
+            if blocked and pending:
+                pending=None
+                msg='Chưa gửi • '+blocked
+        if page==4 and d and locate_wait:
+            target,until=locate_wait
+            if d['locate']==target and d['tick']!=locate_tick:
+                msg=f'Đã gửi CAN • Kiểm tra LED node {target}' if target else 'Main đã nhả Locate'
+                locate_wait=None
+            elif clock()>=until:
+                msg='Chưa xác nhận gửi CAN • Kiểm tra node, NMT và bus'
+                locate_wait=None
+        if page==6 and power_wait:
+            power_wait,msg=power_feedback(power_wait,d,clock())
+        if pending and clock()>pending[3]:
+            pending=None
+            msg='CHƯA GỬI • Hết thời gian xác nhận'
+        if page==3:
+            rows=['ĐẦU RA • GIÁ TRỊ MUỐN GỬI','']+output_rows(out,opts)+[
+                '','J/K chọn đầu ra    +/- đổi giá trị    M mặc định    Enter gửi',
+                'Loa CH8 • Bài 0 dừng • M về Dừng hoặc 30%, Enter gửi.',
+                'Giá trị chọn, chưa xác nhận âm thanh tại loa.']
+        else: rows=report(page,d)
+        if page==4 and d:
+            eyes=locate_nodes(d)
+            if eyes:
+                node,slot,group,on=eyes[eye_index%len(eyes)][:4]
+                active=d['locate']
+                rows=[f'Node {node} • Slot {slot} • {label(LASER_GROUPS,group)}',
+                      'J/K chọn mắt • L rồi Enter nháy 5s • H hủy',
+                      f'Đã gửi Locate node {active}' if active else ('Đã nối' if on else 'Mất kết nối')]+rows
+            else:rows=['Locate cần laser CANopen có Node-ID']+rows
+        if page==2:
+            note='Cờ khóa đang bật • U/D rồi Enter gửi lệnh mới cho Main' if interlock['lift_locked'] else 'U nâng • D hạ • Enter gửi'
+            rows=['MAIN '+status+' • '+(blocked or note)]+rows
+        if page==3:
+            rows=['MAIN '+status+' • '+(blocked or 'Đèn và loa không cần RUN'),
+                  'J/K chọn • +/- đổi • Enter gửi',
+                  'E-STOP và laser ưu tiên cả đèn và loa.']+rows
+        if page==1:
+            rows=['KHÓA BÁNH • '+blocked if blocked else 'RUN • Chưa thấy cờ khóa bánh',
+                  'CHỈ DÙNG GIÁ THỬ • Kê chắc bánh, có người trực E-STOP.',
+                  f'W/S tiến, lùi • Tốc độ {speed} (+/-) • A/D quay cố định • T: {duration(seconds)}']+rows
+            if d and d.get('driver',255)!=255:
+                rows.insert(0,'OUT2 • Nguồn driver '+('BẬT' if d['driver']&1 else 'TẮT')+' • P bật / O tắt • Enter')
+                rows.insert(1,driver_block(samples) or 'Đã dừng • Có thể thử OUT2')
+            if sample: rows.insert(3,'Chênh tổng xung trái / phải   '+sample)
+        notice=service_notice(samples.get(16))
+        if notice and page!=7:rows.insert(0,notice)
+        prompt=''
+        if pending:
+            confirm_key=pending[4]
+            left=max(1,int(pending[3]-clock())+1)
+            prompt=f'CHƯA GỬI • {pending[2]} • {confirm_key} xác nhận ({left}s) • Phím khác hủy'
+            rows.insert(0,prompt)
+        draw(page,True,rows,msg,prompt,int((received-last_request)*1000))
+        k=screen.getch()
+        if k==-1: continue
+        if clock()-last>=120: return 'x',page
+        last=clock()
+        ch=chr(k) if 0<=k<128 else ''
+        if ch in ('q','Q','x','X'): return ch.lower(),page
+        if k==32 and page==1:
+            pending=None
+            ack(req,2,b'N\0')
+            msg='Main đã nhận lệnh dừng bánh'
+            continue
+        # Enter gửi đúng một lần cho lựa chọn đã hiển thị trên trang đèn / loa.
+        if page==3 and not pending and k in ENTER_KEYS:
+            if not output_selected:
+                msg='Chọn đầu ra hoặc giá trị bằng J/K, +/− hoặc M trước khi gửi'
+                continue
+            output_selected=False
+            if blocked or not d:
+                msg='CHƯA GỬI • '+(blocked or 'Thiếu dữ liệu Main')
+                continue
+            title=OUTPUTS[out]+' • '+outname(out,opts[out])
+            pending=(7,bytes([out,opts[out]]),title,clock()+1,'Enter')
+        if pending:
+            cfg,data,title,deadline,confirm=pending[:5]
+            lift_latch=pending[5] if cfg==3 else None
+            pending=None
+            if k in ENTER_KEYS and screen.getmaxyx()[0]>=12 and screen.getmaxyx()[1]>=30 and clock()<deadline and clock()-received<.5:
+                try:
+                    if cfg==2:
+                        output_selected=False
+                        driver_due=0
+                        result,msg=run_wheels(req,data,title,grouped,seconds,opts,out)
+                        last=clock()    # Chờ thao tác tính từ khi bài thử kết thúc.
+                        lock_due=0
+                        sample=None
+                        if result and result['tick']!=d['tick']:
+                            sample=' / '.join(str(b['total']-a['total']) for a,b in zip(d['wheels'],result['wheels']))
+                    elif cfg==11:
+                        msg=locate(req,data[0])
+                        locate_tick=d['tick']
+                        locate_wait=(data[0],clock()+1.)
+                    elif cfg==14 and page==1:
+                        driver_due=0
+                        msg=set_driver(req,data[1])
+                    else:
+                        perform(req,cfg,data,lift_latch,grouped)
+                        if cfg==3:
+                            lift_wait=(data[0],clock()+1.6,d['tick'])
+                            msg='Đã xếp hàng • Chờ Main cấp lệnh'
+                        elif cfg==14:
+                            power_wait=(data[0],data[1],clock()+1.)
+                            msg='Đã xếp hàng • Chờ mức GPIO'
+                        else:
+                            msg='Đã xếp hàng • '+title+' • Kiểm tra tại xe'
+                except WheelBlocked as exc:
+                    msg='Chưa gửi • '+str(exc)
+                    lock_due=0
+                except Rejected as exc:
+                    if cfg==2: raise
+                    msg=str(exc)
+                cu.flushinp()
+                poll=0
+            else: msg='ĐÃ HỦY • Chưa gửi '+title
+            continue
+        follow_output=False
+        if scroll_key(k):
+            output_selected=False
+            continue
+        if k in (cu.KEY_LEFT,cu.KEY_RIGHT,9) or 49<=k<=56:
+            page=k-49 if 49<=k<=56 else (page+(-1 if k==cu.KEY_LEFT else 1))%8
+            output_selected=False
+            lift_wait=power_wait=locate_wait=None
+            scroll=driver_due=0
+            poll=lock_due=0
+            continue
+        if not d: continue
+        ch=ch.lower()
+        if scroll and ((page==1 and ch in ('w','a','s','d','+','-','p','o')) or
+                (page==2 and ch in ('u','d')) or (page==6 and ch in POWER_ACTIONS)):
+            scroll=0
+            msg='Đã về mục đang chọn • Chưa gửi lệnh'
+            continue
+        def ask(cfg,data,title,confirm='Enter'):
+            nonlocal msg
+            if cfg in (2,3,7) and blocked:
+                msg='CHƯA GỬI • '+blocked
+                return None
+            cu.flushinp()
+            return cfg,data,title,clock()+5,confirm
+        if page==1:
+            if ch in ('p','o'):
+                if grouped:
+                    samples=require_all(req)
+                    driver_due=poll=0
+                reason=driver_block(samples) if grouped else 'Main chưa hỗ trợ nguồn driver'
+                if reason:
+                    msg='Chưa gửi • '+reason
+                    continue
+                target=int(ch=='p')
+                title=('BẬT' if target else 'TẮT')+' nguồn driver OUT2 • Khi thoát, Main trả mức cũ nếu dừng an toàn'
+                pending=ask(14,bytes([POWER_DRIVER,target]),title)
+                continue
+            if ch=='t':
+                seconds=RUN_TIMES[(RUN_TIMES.index(seconds)+1)%len(RUN_TIMES)]
+                msg=f'Thử {duration(seconds)} • Chọn hướng rồi Enter'
+                continue
+            if ch in ('+','-'): speed=max(1,min(255,speed+(1 if ch=='+' else -1)))
+            if ch in ('w','a','s','d'):
+                if blocked:
+                    msg='Chưa gửi • '+blocked
+                    continue
+                direction,name={'w':('F','Tiến'),'a':('L','Trái'),'s':('B','Lùi'),'d':('R','Phải')}[ch]
+                pending=ask(2,bytes([ord(direction),speed]),f'GIÁ THỬ {duration(seconds)} • {name} • '+(f'tốc độ {speed}' if direction in 'FB' else 'tốc độ quay cố định'))
+        elif page==2 and ch in ('u','d'):
+            title='NÂNG hết hành trình' if ch=='u' else 'HẠ hết hành trình'
+            if interlock['lift_locked']:title+=' • Main có thể nhả khóa và chạy ngay'
+            pending=ask(3,bytes([2 if ch=='u' else 1]),title)
+            if pending:pending+=(interlock['lift_locked'],)
+        elif page==3:
+            follow_output=True
+            if ch in ('j','k'): k=cu.KEY_DOWN if ch=='j' else cu.KEY_UP
+            if k in (cu.KEY_UP,cu.KEY_DOWN) or ch in ('+','-','m'):
+                out=edit_output(out,opts,109 if ch=='m' else k)
+                output_selected=True
+                msg=OUTPUTS[out]+' • '+outname(out,opts[out])+' • Enter gửi'
+        elif page==4 and ch in ('j','k','l','h'):
+            eyes=locate_nodes(d)
+            scroll=0
+            if not eyes:
+                msg='Locate cần laser CANopen có Node-ID'
+                continue
+            if ch in ('j','k'):
+                eye_index=(eye_index+(1 if ch=='j' else -1))%len(eyes)
+                continue
+            target=eyes[eye_index%len(eyes)][0] if ch=='l' else 0
+            if target and d['locate']==target:
+                msg='Mắt này đang Locate • H hủy hoặc chờ hết 5s'
+                continue
+            pending=ask(11,bytes([target]),f'Nháy LED node {target} trong 5s' if target else 'Hủy Locate')
+        elif page==6 and d['profile']==6 and ch in POWER_ACTIONS:
+            function,on,name=POWER_ACTIONS[ch]
+            pending=ask(14,bytes([function,on]),name)
+
+def bench_read(req,cfg):
+    if cfg not in ALL_CONFIGS:
+        raise ProtocolError('Chỉ đọc báo cáo')
+    cmd=READ_ONLY | cfg
+    reply=req(cmd)
+    if reply[:2]!=struct.pack('<H',cmd):
+        raise ProtocolError('Sai mã phản hồi')
+    return decode_report(cfg,struct.pack('<H',cfg)+reply[2:])
+
+def service_notice(d):
+    if not d:return 'CHỜ • Thiếu trạng thái Main'
+    issues=[]
+    if d['status']==2 or d['buttons']&4:issues.append('E-STOP')
+    if d['buttons']&32:issues.append('Lỗi driver bánh trái')
+    if d['buttons']&64:issues.append('Lỗi driver bánh phải')
+    if d['pallet']:issues.append('Chống va')
+    if d['need_charge']:issues.append('Yêu cầu sạc')
+    if d['charging']:issues.append('Sạc bước '+str(d['charging']))
+    # Cờ không có lộ trình và nút đầu là trạng thái bình thường khi kiểm tra tại chỗ.
+    issues.extend(name for i,name in enumerate(FLAGS) if i not in (7,9) and d['reasons']&(1<<i))
+    if d['reasons']>>len(FLAGS):issues.append('Cờ Main chưa giải mã')
+    if issues:
+        more=f' (+{len(issues)-1}, mục 8)' if len(issues)>1 else ''
+        return 'CẢNH BÁO • '+issues[0]+more
+    if d['status']==1 and d['buttons']&1:return 'MAIN STOP • Nhả RUN rồi nhấn lại khi thử bánh'
+    return ''
+
+def entry_status(req):
+    try:
+        d=bench_read(req,16)
+        if d:return 'Kiểm tra phiên khác, thời gian chờ hoặc Main chưa hỗ trợ OPEN 05 • '+(service_notice(d) or label(STATUS,d['status']))
+    except (RuntimeError,OSError,ValueError):
+        pass
+    return 'Không đọc được trạng thái sau yêu cầu'
+
+def confirm_service(page):
+    cu.flushinp()
+    until=clock()+10
+    screen.timeout(150)
+    while clock()<until:
+        draw(page,False,['VÀO SERVICE CH8  /  CHỜ XÁC NHẬN',
+            'DỪNG XE VÀ BÀN NÂNG • HỦY LỘ TRÌNH TRÊN MAIN • Yêu cầu dừng sạc.',
+            'Có người giám sát và E-STOP tại xe.',f'{page+1} {PAGES[page]} • Còn {int(until-clock())+1}s'],
+            '', 'Enter xác nhận    Esc hủy    Q thoát')
+        k=screen.getch()
+        if k in (-1,cu.KEY_RESIZE):continue
+        if k in (81,113):return 'q'
+        h,w=screen.getmaxyx()
+        return 'ok' if k in ENTER_KEYS and clock()<until and h>=12 and w>=30 else 'cancel'
+    return 'cancel'
+
+def main(win):
+    global screen
+    screen=win
+    try: cu.curs_set(0)
+    except cu.error: pass
+    global palette
+    palette=False
+    if cu.has_colors():
+        try:
+            cu.start_color()
+            for i,color in enumerate([cu.COLOR_CYAN,cu.COLOR_GREEN,cu.COLOR_YELLOW,cu.COLOR_RED,cu.COLOR_WHITE],1):
+                cu.init_pair(i,color,cu.COLOR_BLACK)
+            palette=True
+        except cu.error:
+            pass
+    cu.set_escdelay(35)
+    page=7
+    msg=''
+    while True:
+        try:
+            with connect() as req:
+                while True:
+                    action,page,grouped=live_overview(req,page,msg)
+                    if action=='q':return 'Đã đóng Check All'
+                    answer=confirm_service(page)
+                    if answer=='q':return 'Đã thoát'
+                    if answer!='ok':
+                        msg='Đã hủy • Chưa xin quyền'
+                        continue
+                    cu.flushinp()
+                    with service(req):
+                        screen.timeout(35)
+                        action,page=loop(req,page,grouped)
+                    msg='Đã nhả CH8 • Kiểm tra OUT2 trước AUTO' if page==1 else 'Đã nhả CH8'
+                    if action=='q':return msg
+        except (OSError,RuntimeError,ValueError,KeyError) as exc:
+            cu.flushinp()
+            screen.timeout(-1)
+            draw(page,False,['CHECK ALL • '+str(exc)],'', 'Enter xem lại • Q thoát')
+            while True:
+                k=screen.getch()
+                if k in (81,113):return str(exc)
+                if k in ENTER_KEYS:break
+            msg=''
+
+if __name__=='__main__':
+    if sys.argv[1:] not in ([],['all'],['--all']):
+        sys.exit('service-check  •  Check All liên tục  •  1–8 chọn mục  •  E rồi Enter thử riêng  •  X nhả  •  Q thoát')
+    if not sys.stdin.isatty() or not sys.stdout.isatty(): sys.exit('Cần SSH có terminal (ssh -t)')
+    locale.setlocale(locale.LC_ALL,'')
+    def interrupt(*_): raise KeyboardInterrupt
+    for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGTSTP): signal.signal(sig,interrupt)
+    try: print(cu.wrapper(main))
+    except KeyboardInterrupt: print('Đã ngắt giao diện.')
+    except (cu.error,RuntimeError,OSError) as exc: sys.exit(str(exc))

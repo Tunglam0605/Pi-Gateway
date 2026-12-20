@@ -10,7 +10,7 @@ from gateway.router import GatewayRouter
 
 
 class ControlPriorityTests(unittest.IsolatedAsyncioTestCase):
-    async def test_wheel_command_precedes_waiting_vda_but_diagnostics_does_not(self):
+    async def test_service_precedes_waiting_vda_for_all_requests(self):
         class Driver:
             name = "fake-uart"
 
@@ -32,8 +32,8 @@ class ControlPriorityTests(unittest.IsolatedAsyncioTestCase):
         router.turns.exchange = exchange
         move = encode_frame(1, 18, REQUEST.pack(2, 2, 0, 1, 1, 5, 5), session=1)
         for request, expected in ((move, ["watch", "service", "vda"]),
-                                  (encode_frame(2, 16), ["watch", "vda", "service"]),
-                                  (encode_frame(3, 18), ["watch", "vda", "service"])):
+                                  (encode_frame(2, 16), ["watch", "service", "vda"]),
+                                  (encode_frame(3, 18), ["watch", "service", "vda"])):
             order.clear()
             entered.clear()
             finish_watch.clear()

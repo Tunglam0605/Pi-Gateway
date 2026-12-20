@@ -16,6 +16,7 @@ class MuxV1Protocol(FrameProtocol):
 
     def __init__(self, max_payload: int) -> None:
         self.max_payload = max_payload
+        self.crc_errors = 0
         self.max_frame = FRAME_OVERHEAD + max_payload
 
     def frame_length(self, buffer: bytearray) -> Optional[int]:
@@ -34,4 +35,7 @@ class MuxV1Protocol(FrameProtocol):
         payload_length = int.from_bytes(frame[5:7], "little")
         if len(frame) != FRAME_OVERHEAD + payload_length:
             return False
-        return crc16_ccitt_false(frame[2:-2]) == int.from_bytes(frame[-2:], "little")
+        if crc16_ccitt_false(frame[2:-2]) != int.from_bytes(frame[-2:], "little"):
+            self.crc_errors += 1
+            return False
+        return True

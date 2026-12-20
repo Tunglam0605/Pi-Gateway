@@ -82,12 +82,13 @@ wait_tcp() {
   return 1
 }
 
-LINK=''; SOURCE=''; RUN_USER='admin'; UART=''; ROOT='/opt/b300-gateway'; WEB_BIND='0.0.0.0'; WEB_PORT='8080'
+LINK=''; SOURCE=''; RUN_USER='admin'; UART=''; ROOT='/opt/b300-gateway'; ROOT_EXPLICIT=0
+WEB_BIND='0.0.0.0'; WEB_PORT='8080'
 while (($#)); do
   case "$1" in
     --link) LINK="$2"; shift 2;;
     --source) SOURCE="$2"; shift 2;; --user) RUN_USER="$2"; shift 2;; --uart) UART="$2"; shift 2;;
-    --root) ROOT="$2"; shift 2;; --web-bind) WEB_BIND="$2"; shift 2;; --web-port) WEB_PORT="$2"; shift 2;;
+    --root) ROOT="$2"; ROOT_EXPLICIT=1; shift 2;; --web-bind) WEB_BIND="$2"; shift 2;; --web-port) WEB_PORT="$2"; shift 2;;
     *) echo "Unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -110,18 +111,58 @@ case "$LINK" in
   ''|uart|rs485) ;;
   *) echo '--link must be uart or rs485' >&2; exit 2;;
 esac
+SOURCE="$(realpath -- "$SOURCE")"
+installed_root="$(systemctl show gatewayd.service --property=WorkingDirectory --value 2>/dev/null || true)"
+if [[ $installed_root == /* && -f $installed_root/gateway.yaml ]]; then
+  if ((ROOT_EXPLICIT)) && [[ $(realpath -m -- "$ROOT") != $(realpath -- "$installed_root") ]]; then
+    echo "Gateway already installed at $installed_root. Use the existing --root to upgrade." >&2
+    exit 2
+  fi
+  ROOT=$installed_root
+elif [[ ! -f $ROOT/gateway.yaml ]] && systemctl is-active --quiet gatewayd.service; then
+  echo "Cannot locate the running Gateway configuration. Pass the existing --root." >&2
+  exit 2
+fi
+[[ $SOURCE != "$(realpath -m -- "$ROOT")" ]] || { echo 'Extract the package into a separate source directory.' >&2; exit 2; }
 check_platform
 SETUP=$(mktemp /tmp/b300-watch-install.XXXXXXXX)
 trap 'rm -f -- "$SETUP"' EXIT
 install -m 0600 -- "$SOURCE/tools/setup-watch-pi.pyz" "$SETUP"
-printf '%s  %s\n' '82a91d9334e48bdc728d6af1ef145a6feda1813a200059f7b384e630fe48eb22' "$SETUP" | sha256sum --check --status
+printf '%s  %s\n' '1c9c028e5e6eead9e778b00b16277a67a5aa8e6bba6f7716a6629c99412b1c76' "$SETUP" | sha256sum --check --status
 ensure_packages
+
+install_ota_directories() {
+  install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 "$OTA_HOME/firmware" "$OTA_HOME/backup" "$OTA_HOME/uploads"
+  install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 \
+    "$OTA_HOME/laser-canopen-ota/uploads" \
+    "$OTA_HOME/laser-canopen-ota/firmware" \
+    "$OTA_HOME/laser-canopen-ota/backup"
+}
+
+setup_watch() {
+  wait_symlink /run/b300/tty-watch 30
+  /usr/bin/python3 -I "$SETUP" --serial /run/b300/tty-watch
+  wait_service b300-watch 30
+  wait_tcp 127.0.0.1 8765 30
+}
+
+if [[ -f $ROOT/gateway.yaml ]]; then
+  echo "Upgrading the running Gateway at $ROOT. Existing WebUI credentials and address are preserved."
+  upgrade=(--source "$SOURCE" --root "$ROOT" --user "$RUN_USER" --uart "$UART" --with-watch --manage-controller --apply)
+  if [[ -n $LINK ]]; then upgrade+=(--link "$LINK"); fi
+  /usr/bin/python3 "$SOURCE/tools/update_integrated_pi.py" "${upgrade[@]}"
+  install_ota_directories
+  install -o root -g root -m 0755 "$ROOT/tools/b300_webui_token.sh" /usr/local/bin/b300-webui-token
+  systemctl enable gatewayd otad b300-webui
+  setup_watch
+  install -o root -g root -m 0755 "$ROOT/tools/service-check" /usr/local/bin/service-check
+  echo "Upgraded B300 Gateway, Watch and agvctl2 at $ROOT"
+  exit 0
+fi
+
 usermod -aG dialout "$RUN_USER"
-install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 "$ROOT" "$OTA_HOME/firmware" "$OTA_HOME/backup" "$OTA_HOME/uploads"
-install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 \
-  "$OTA_HOME/laser-canopen-ota/uploads" \
-  "$OTA_HOME/laser-canopen-ota/firmware" \
-  "$OTA_HOME/laser-canopen-ota/backup"
+install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 "$ROOT"
+install_ota_directories
 cp -a "$SOURCE/." "$ROOT/"
 chown -R "$RUN_USER:$RUN_GROUP" "$ROOT" "$OTA_HOME"
 
@@ -179,13 +220,11 @@ wait_service b300-webui 30
 WEB_PROBE_HOST=$WEB_BIND
 [[ $WEB_PROBE_HOST == 0.0.0.0 ]] && WEB_PROBE_HOST=127.0.0.1
 wait_tcp "$WEB_PROBE_HOST" "$WEB_PORT" 30
-wait_symlink /run/b300/tty-watch 30
-/usr/bin/python3 -I "$SETUP" --serial /run/b300/tty-watch
-wait_service b300-watch 30
-wait_tcp 127.0.0.1 8765 30
+setup_watch
 wait_symlink /run/b300/tty-laser-ota 30
 wait_symlink /run/b300/tty-service 30
 install -d -m 0755 /usr/local/bin
 printf '#!/bin/bash\nexec env PYTHONPATH=%q /usr/bin/python3 -m agvctl2 "$@"\n' "$ROOT" > /usr/local/bin/agvctl2
 chmod 0755 /usr/local/bin/agvctl2
+install -o root -g root -m 0755 "$ROOT/tools/service-check" /usr/local/bin/service-check
 echo "Installed B300 Gateway, Watch and agvctl2 at $ROOT"

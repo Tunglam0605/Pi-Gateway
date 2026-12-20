@@ -33,9 +33,10 @@ from core import (
     parse_info,
 )
 from uart import (
-    MAX_CHUNK_SIZE,
+    DEFAULT_CHUNK_SIZE,
     B300OtaClient,
     OtaProtocolError,
+    OtaRejected,
     parse_update_check_frame,
     validate_application_target,
 )
@@ -563,7 +564,7 @@ class OtaDaemon:
         assert self.client is not None and self.firmware is not None
         client = self.client
         firmware = self.firmware
-        total = (len(firmware["image"]) + MAX_CHUNK_SIZE - 1) // MAX_CHUNK_SIZE
+        total = (len(firmware["image"]) + DEFAULT_CHUNK_SIZE - 1) // DEFAULT_CHUNK_SIZE
         with self.lock:
             self.phase = "PRECHECK"
             self.progress = 0.0
@@ -577,6 +578,8 @@ class OtaDaemon:
         self.log(f"{source}: starting OTA {firmware['size']:,} bytes, {total} chunks", "TX")
         try:
             def progress(message: str) -> None:
+                if message.startswith("HA22 retry"):
+                    self.log(message, "WARN")
                 lower = message.lower()
                 with self.lock:
                     if "bootloader ready" in lower:
@@ -588,11 +591,11 @@ class OtaDaemon:
                             self.phase = "TRANSFER"
                             self.sent_chunks = int(match.group(1))
                             self.total_chunks = int(match.group(2))
-                            self.sent_bytes = min(self.sent_chunks * MAX_CHUNK_SIZE, firmware["size"])
+                            self.sent_bytes = min(self.sent_chunks * DEFAULT_CHUNK_SIZE, firmware["size"])
                             self.progress = self.sent_bytes * 100.0 / firmware["size"]
                     self.progress_text = message
 
-            client.upload(firmware["image"], MAX_CHUNK_SIZE, 8.0, firmware["manifest"], progress=progress)
+            client.upload(firmware["image"], DEFAULT_CHUNK_SIZE, 8.0, firmware["manifest"], progress=progress)
             with self.lock:
                 self.phase = "APP_CHECK"
                 self.progress = 99.8
@@ -606,7 +609,7 @@ class OtaDaemon:
             # START.OK can be lost while STM32 changes from bootloader to APP.
             # A success fallback is safe only after every HA22 chunk was ACKed,
             # and only if a fresh INFO exactly matches the uploaded package.
-            if self.sent_chunks == total:
+            if self.sent_chunks == total and not isinstance(error, OtaRejected):
                 device = self._confirm_application(client, firmware)
                 if device is not None:
                     self.log(f"Final ACK missed ({error}); APP verification succeeded", "WARN")

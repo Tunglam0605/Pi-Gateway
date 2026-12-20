@@ -21,13 +21,23 @@ APP_BASE_ADDRESS = 0x08010000
 APP_FLASH_END_ADDRESS = 0x08080000
 DEFAULT_BAUDRATE = 230400
 MAX_CHUNK_SIZE = 480
-# Per-chunk ACK is normally tens of milliseconds.  Keep a small margin for
-# USB/PTY jitter while detecting a disconnected UART promptly.
-CHUNK_ACK_TIMEOUT_SECONDS = 2.0
+# 28 header + 448 data + 2 trailer fits a single 480-byte MUX payload.
+DEFAULT_CHUNK_SIZE = 448
+CHUNK_ACK_TIMEOUT_SECONDS = 0.7
+CHUNK_RETRIES = 2
+CHUNK_BUDGET_SECONDS = 2.4  # Bootloader v6.5 resets after 3 s of inactivity.
 DEFAULT_GATEWAY_PTY = "/run/b300/tty-ota"
 
 
 class OtaProtocolError(RuntimeError):
+    pass
+
+
+class OtaTimeout(OtaProtocolError):
+    pass
+
+
+class OtaRejected(OtaProtocolError):
     pass
 
 
@@ -210,26 +220,19 @@ class B300OtaClient:
                     self.rx.clear()
                 return None
 
-            # All STM32 -> OTA-tool control frames start with an uppercase
-            # ASCII command (INFO, HA20, OTACHECK, ...).  A failed HA22
-            # transfer can leave one binary byte before the next frame.  Do
-            # not let that malformed prefix consume the valid frame after it.
-            if len(self.rx) >= 3 and not (ord("A") <= self.rx[2] <= ord("Z")):
-                next_start = self.rx.find(b"#.", 2)
-                if next_start >= 0:
-                    del self.rx[:next_start]
-                    continue
-
-                end = self.rx.find(b".@", 2)
-                if end >= 0:
-                    del self.rx[:end + 2]
-                elif len(self.rx) > 4096:
-                    self.rx.clear()
-                return None
-
+            # A truncated ASCII reply must not consume the next ACK or FAIL.
             end = self.rx.find(b".@", 2)
+            next_start = self.rx.find(b"#.", 2)
+            if next_start >= 0 and (end < 0 or next_start < end):
+                del self.rx[:next_start]
+                continue
             if end < 0:
+                if len(self.rx) > 4096:
+                    self.rx[:] = self.rx[-1:]
                 return None
+            if not ord("A") <= self.rx[2] <= ord("Z"):
+                del self.rx[:end + 2]
+                continue
             frame = bytes(self.rx[:end + 2])
             del self.rx[:end + 2]
             self.log("RX", frame)
@@ -275,16 +278,49 @@ class B300OtaClient:
             if frame is not None:
                 return frame
 
-        raise OtaProtocolError("timeout waiting for STM32 response")
+        raise OtaTimeout("timeout waiting for STM32 response")
+
+    def _response(self, timeout: float, in_transfer: bool = True) -> bytes:
+        response = self.receive_frame(timeout)
+        if b".FAIL." in response:
+            raise OtaRejected(response[:128].decode("ascii", errors="replace"))
+        if in_transfer and response.startswith(b"#.OTACHECK."):
+            raise OtaRejected("STM32 restarted OTA session (OTACHECK)")
+        return response
 
     def request(self, frame: bytes, expected_prefix: bytes, timeout: float = 3.0) -> bytes:
         self.send(frame)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            response = self.receive_frame(max(0.01, deadline - time.monotonic()))
+            response = self._response(deadline - time.monotonic(), in_transfer=expected_prefix.startswith((b"#.HA21.", b"#.START.")))
             if response.startswith(expected_prefix):
                 return response
-        raise OtaProtocolError(f"did not receive expected response {expected_prefix!r}")
+        raise OtaTimeout(f"did not receive expected response {expected_prefix!r}")
+
+    def _send_chunk(self, frame, offset, length, crc, retries, report):
+        deadline = time.monotonic() + CHUNK_BUDGET_SECONDS
+        expected = f"#.HA22.OK.{offset:08X}.{length:04X}.{crc:08X}.{offset + length:08X}.@".encode()
+        for attempt in range(retries + 1):
+            if time.monotonic() >= deadline:
+                break
+            self.send(frame)
+            if attempt:
+                report(f"HA22 retry {attempt}/{retries} offset=0x{offset:08X}")
+            until = min(deadline, time.monotonic() + (CHUNK_ACK_TIMEOUT_SECONDS if retries else 2.0))
+            while (remaining := until - time.monotonic()) > 0:
+                try:
+                    reply = self._response(remaining)
+                except OtaTimeout:
+                    break
+                if reply.upper() == expected:
+                    return
+                if reply.startswith(b"#.HA22.OK."):
+                    # An ACK for a previously completed chunk may follow a retry.
+                    old = re.fullmatch(rb"#\.HA22\.OK\.([0-9A-Fa-f]{8})\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{8}\.[0-9A-Fa-f]{8}\.@", reply)
+                    if old and int(old[1], 16) < offset:
+                        continue
+                    raise OtaRejected(f"invalid HA22 ACK at 0x{offset:08X}: {reply[:96]!r}")
+        raise OtaTimeout(f"HA22 ACK timeout offset=0x{offset:08X}, length={length}")
 
     def info(self) -> bytes:
         return self.request(b"#.INFO.@", b"#.INFO.OK.")
@@ -294,6 +330,8 @@ class B300OtaClient:
         while time.monotonic() < deadline:
             try:
                 response = self.info()
+            except OtaRejected:
+                raise
             except OtaProtocolError:
                 time.sleep(0.2)
                 continue
@@ -323,6 +361,10 @@ class B300OtaClient:
             report(warning)
         image_crc = zlib.crc32(image) & 0xFFFFFFFF
         chunks = list(split_chunks(image, chunk_size))
+        # Only the verified F407 v6.5 protocol supports replay in this client.
+        retries = CHUNK_RETRIES if (boot_info["board"], boot_info["firmware"], boot_info["protocol"]) == (
+            "B300_F407ZE", 0x00060500, 0x00030000
+        ) else 0
 
         report("Bootloader ready; starting OTA session")
         self.request(b"#.HA20..@", b"#.HA20.OK.")
@@ -333,7 +375,10 @@ class B300OtaClient:
             chunk_crc = zlib.crc32(data) & 0xFFFFFFFF
             header = f"#.HA22..{offset:08X}{len(data):04X}{chunk_crc:08X}".encode("ascii")
             frame = header + data + b".@"
-            self.request(frame, b"#.HA22.OK.", timeout=CHUNK_ACK_TIMEOUT_SECONDS)
+            try:
+                self._send_chunk(frame, offset, len(data), chunk_crc, retries, report)
+            except OtaRejected as error:
+                raise OtaRejected(f"HA22 {number}/{len(chunks)} offset=0x{offset:08X}: {error}") from error
             report(f"chunk {number}/{len(chunks)}: offset=0x{offset:08X}, size={len(data)}")
 
         self.request(b"#.START..@", b"#.START.OK.", timeout=20.0)
@@ -346,7 +391,7 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=DEFAULT_BAUDRATE)
     parser.add_argument("--image", type=pathlib.Path, help="Keil Intel HEX or raw BIN application image")
     parser.add_argument("--app-base", type=lambda value: int(value, 0), default=APP_BASE_ADDRESS)
-    parser.add_argument("--chunk-size", type=int, default=MAX_CHUNK_SIZE)
+    parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     parser.add_argument("--boot-timeout", type=float, default=8.0)
     parser.add_argument("--info", action="store_true", help="query INFO only; do not reset or upload")
     parser.add_argument("--yes", action="store_true", help="confirm erase and OTA upload")

@@ -26,9 +26,17 @@ Node-ID phải là ID CANopen hợp lệ, duy nhất trên bus. Định vị m�
 
 ## Cài nâng cấp
 
-Cài firmware Main hỗ trợ CH7 adapter v2 và CH8 bằng luồng OTA Main gốc trước. Hoàn tất phiên phục hồi từ bản CH7 v1 trước khi nâng cấp cả hai phía. Đặt xe trong cửa sổ bảo trì; trình cài không tự dừng hoặc khởi động AGV_Controller và không nạp MCU.
+Cài firmware Main hỗ trợ CH7 adapter v2 và CH8 bằng luồng OTA Main gốc trước. Hoàn tất phiên phục hồi từ bản CH7 v1 trước khi nâng cấp cả hai phía. Đặt xe trong cửa sổ bảo trì. Bộ cài Pi không nạp MCU.
 
-Cài mới bằng `tools/install_pi_gateway.sh` sẽ tạo cả Watch CH5, OTA laser CH7, Service CH8 và lệnh `agvctl2`. Nếu Pi đã có Watch và dùng trình nâng cấp bên dưới, cấu hình Watch hiện hữu được giữ lại. Dùng bộ cài Gateway đầy đủ cho bản tích hợp này. Tùy chọn `--upgrade-mux-router` trong gói Watch rời thuộc bản Gateway trước CH7/CH8.
+Dùng cùng lệnh cho Pi mới và Pi đã chạy bộ Gateway cũ. Chạy từ thư mục vừa giải nén, khi xe đã dừng và OTA đang rảnh:
+
+```bash
+sudo bash tools/install_pi_gateway.sh --source "$PWD" --user admin --uart /dev/serial0
+```
+
+Thay `/dev/serial0` bằng đường dẫn UART thực tế của xe. Khi nâng cấp, trình cài nhận diện bản cũ, sao lưu, cài Watch CH5, OTA laser CH7, Service CH8 và lệnh `agvctl2`. Nếu Controller đang chạy, trình cài tạm dừng rồi khôi phục dịch vụ. Thư viện firmware và mã đăng nhập WebUI được giữ. Tùy chọn `--upgrade-mux-router` của gói Watch rời dành cho bản Gateway trước CH7/CH8.
+
+Có thể dùng trình nâng cấp trực tiếp để xem trước hoặc quản lý Controller thủ công.
 
 Đọc kế hoạch, chưa thay đổi dịch vụ:
 
@@ -36,7 +44,7 @@ Cài mới bằng `tools/install_pi_gateway.sh` sẽ tạo cả Watch CH5, OTA l
 python3 tools/update_integrated_pi.py --root /opt/b300-gateway --user admin
 ```
 
-Áp dụng trên Pi:
+Áp dụng trực tiếp sau khi đã dừng Controller:
 
 ```bash
 sudo python3 tools/update_integrated_pi.py --root /opt/b300-gateway --user admin --apply

@@ -105,8 +105,10 @@ class GatewayRouter:
 
         # MUX is one physical-link envelope parser, even when several PTYs
         # are mapped to different IDs.  Therefore it is registered once.
+        self._ota_errors = {"sequence_gaps": 0, "pty_failures": 0, "tx_failures": 0}
         if self._mux_channels:
-            channel_protocols.append(("__mux_v1__", MuxV1Protocol(HARD_MAX_PAYLOAD)))
+            self._mux_protocol = MuxV1Protocol(HARD_MAX_PAYLOAD)
+            channel_protocols.append(("__mux_v1__", self._mux_protocol))
 
         self._physical_decoder = MultiplexedDecoder(channel_protocols)
 
@@ -139,6 +141,8 @@ class GatewayRouter:
             name: {
                 "virtual_path": str(runtime.port.path),
                 "client_connected": runtime.port.client_connected,
+                **({"link_crc_errors": self._mux_protocol.crc_errors, **self._ota_errors}
+                   if name == "ota" and self._mux_channels else {}),
                 **({"mux_turn": True,
                     "rs485_mux_turn": True,  # Compatibility with older Deploy clients.
                     "turn_timeout_ms": runtime.config.turn_timeout_ms,
@@ -372,6 +376,8 @@ class GatewayRouter:
             try:
                 await completion
             except Exception as error:
+                if runtime.config.name == "ota":
+                    self._ota_errors["tx_failures"] += 1
                 self._logger.warning("drop MUX TX channel=%s because physical UART is unavailable (%s)", runtime.config.name, error)
                 return
 
@@ -408,12 +414,14 @@ class GatewayRouter:
                     self._mux_stats["invalid_control"] += 1
                     self._logger.warning("drop unknown MUX control event sequence=%d bytes=%d", sequence, payload_length)
             return
+        runtime = self._mux_channels.get(channel_id)
         expected_sequence = self._mux_rx_expected.get(channel_id)
         if expected_sequence is not None and sequence != expected_sequence:
             self._mux_stats["sequence_gaps"] += 1
+            if runtime and runtime.config.name == "ota":
+                self._ota_errors["sequence_gaps"] += 1
             self._logger.warning("MUX RX sequence gap channel_id=%d expected=%d received=%d", channel_id, expected_sequence, sequence)
         self._mux_rx_expected[channel_id] = (sequence + 1) & 0xFFFF
-        runtime = self._mux_channels.get(channel_id)
         if runtime is None:
             self._mux_stats["unknown_channel"] += 1
             self._logger.warning("drop MUX RX unknown channel_id=%d sequence=%d bytes=%d", channel_id, sequence, payload_length)
@@ -425,6 +433,8 @@ class GatewayRouter:
         self._mux_stats["rx_frames"] += 1
         if not delivered:
             self._mux_stats["delivery_failures"] += 1
+            if runtime.config.name == "ota":
+                self._ota_errors["pty_failures"] += 1
             self._logger.debug("MUX RX channel=%s dropped because PTY client is closed", runtime.config.name)
 
     def _refresh_mode_lease(self, mode: str, seconds: float) -> None:

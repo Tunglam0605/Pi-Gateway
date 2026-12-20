@@ -1,14 +1,14 @@
 # B300 Pi Gateway + Watch · 2026-11-25
 
 Gói cài đầy đủ cho Pi, gồm Gateway MUX, VDA, OTA Main, Watch CH5, OTA laser CH7 và `agvctl2` CH8. Gói cũng chỉnh ngưỡng RX cho PL011 tương thích.
-Ví dụ cài mới từ thư mục đã giải nén, với xe dùng UART trực tiếp:
+Ví dụ cài hoặc nâng cấp từ thư mục đã giải nén, với xe dùng UART trực tiếp:
 
 ```bash
 sudo bash tools/install_pi_gateway.sh --source "$PWD" --user admin --uart /dev/serial0
 ```
 
 UART và RS485 dùng chung bộ điều phối hỏi–đáp MUX. Chọn đường dẫn cổng thực tế bằng `--uart`. Tuỳ chọn `--link` chỉ đổi nhãn hiển thị.
-Installer đầy đủ ghi lại gateway.yaml và cấu hình WebUI. Khi nâng cấp xe có cấu hình riêng, xem [hướng dẫn tích hợp Service và OTA laser](docs/19_MAIN_TICH_HOP_SERVICE_LASER.md).
+Trình cài tự nhận bản Gateway cũ. Khi xe đã dừng và OTA đang rảnh, trình cài tạm dừng Controller nếu đang chạy, nâng cấp Gateway, rồi khôi phục Controller. Cấu hình WebUI, kho firmware và các kênh hiện hữu được giữ. Dùng `--uart` để chỉ định đúng cổng của xe. [Hướng dẫn tích hợp Service và OTA laser](docs/19_MAIN_TICH_HOP_SERVICE_LASER.md)
 Log `UART RX: verified` xác nhận ngưỡng RX 2 byte; `skipped` hoặc `deferred` cho biết lý do.
 Xem kết quả trên Pi bằng `cat /run/b300-uart-rx.status`. Gói không chứa firmware STM32.
 

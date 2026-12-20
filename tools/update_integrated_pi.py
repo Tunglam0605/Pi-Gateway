@@ -2,7 +2,8 @@
 """Add CH7/CH8 to the original Pi setup, preserving vehicle UART and WebUI auth.
 
 Default is a read-only plan. --apply installs a new release with a rollback
-snapshot; it never starts AGV_Controller, opens Service mode or flashes an MCU.
+snapshot. The install wrapper can pause and restore an active Controller.
+The updater never opens Service mode or flashes an MCU.
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ from tools.ota_session import read_session
 SERVICES = ('gatewayd', 'otad', 'b300-webui')
 
 
-def merged_config(original, *, retire_factory=False):
+def merged_config(original, *, retire_factory=False, with_watch=False, uart=None, link=None):
     result = copy.deepcopy(original)
     if result.get('version') != 2:
         raise ValueError('The original Gateway schema version 2 is required')
@@ -41,18 +42,29 @@ def merged_config(original, *, retire_factory=False):
             del result['channels']['factory']
     result.setdefault('protocols', {}).setdefault('mux_v1',
         {'type': 'mux_v1', 'protected': False, 'label': 'B300 MUX V1', 'max_payload': 480})
-    for name, ident, priority in (('laser_ota', 7, 150), ('service', 8, 30)):
-        port = 'tty-laser-ota' if ident == 7 else 'tty-service'
+    channels = [
+        ('laser_ota', 7, 'tty-laser-ota', 150, 'Laser CANopen OTA'),
+        ('service', 8, 'tty-service', 254, 'CH8 Service'),
+    ]
+    if with_watch:
+        channels.append(('watch', 5, 'tty-watch', 30, 'Watch'))
+    for name, ident, port, priority, label in channels:
         for existing, channel in result['channels'].items():
             if (channel.get('channel_id') == ident or channel.get('virtual_port') == port) and existing != name:
                 raise ValueError(f'Reserved CH{ident} conflicts with {existing}')
         current = result['channels'].get(name)
         if current and (current.get('channel_id') != ident or current.get('virtual_port') != port):
             raise ValueError(f'Existing {name} differs from the integrated contract')
-        result['channels'][name] = dict(enabled=True, protected=ident == 7,
-            label='Laser CANopen OTA' if ident == 7 else 'agvctl2 Service',
-            driver='stm32_uart', protocol='mux_v1', channel_id=ident,
-            virtual_port=port, priority=priority, blocked_by=['ota'])
+        if name == 'watch' and current:
+            current['enabled'] = True
+        else:
+            result['channels'][name] = dict(enabled=True, protected=ident == 7,
+                label=label, driver='stm32_uart', protocol='mux_v1', channel_id=ident,
+                virtual_port=port, priority=priority, blocked_by=['ota'])
+    if uart:
+        result['drivers']['stm32_uart']['connection']['port'] = uart
+    if link:
+        result['drivers']['stm32_uart']['label'] = f'Main STM32 {link.upper()}'
     validate_config(normalize_config(result))
     return result
 
@@ -87,7 +99,9 @@ def apply(args, config):
         raise RuntimeError('--apply requires sudo')
     account = pwd.getpwnam(args.user)
     home = Path(account.pw_dir) / 'B300_OTA'
-    if active('Agv_Controller.service'):
+    controller = 'Agv_Controller.service'
+    controller_running = active(controller)
+    if controller_running and not args.manage_controller:
         raise RuntimeError('Installation requires an idle maintenance window; Controller was left unchanged')
     previous_status = request_json('/run/b300/otad.sock', {'action': 'status'})
     if previous_status.get('phase') != 'IDLE' or (previous_status.get('device') or {}).get('mode') != 'APP':
@@ -109,6 +123,9 @@ def apply(args, config):
         if path.exists():
             shutil.copy2(path, saved_units/path.name)
     new_link = args.root.with_name(args.root.name + '.new')
+    service_launcher = Path('/usr/local/bin/service-check')
+    if service_launcher.exists():
+        shutil.copy2(service_launcher, backup/'service-check-launcher')
     launcher = Path('/usr/local/bin/agvctl2')
     if launcher.exists():
         shutil.copy2(launcher, backup/'agvctl2-launcher')
@@ -117,16 +134,23 @@ def apply(args, config):
     # This existing API also works on the original NAS/legacy daemon. It
     # atomically refuses active Main OTA and suspends automatic/manual starts
     # until we stop that daemon immediately below (well within its 10s lease).
-    lease = request_json('/run/b300/otad.sock', {'action':'firmware-library-lease-acquire'})
-    if not lease.get('ok'):
-        raise RuntimeError('Existing otad refused the installation lease')
+    lease = None
+    services_touched = False
+    controller_stopped = False
     try:
+        if controller_running:
+            controller_stopped = True
+            run('systemctl', 'stop', controller)
+        lease = request_json('/run/b300/otad.sock', {'action':'firmware-library-lease-acquire'})
+        if not lease.get('ok'):
+            raise RuntimeError('Existing otad refused the installation lease')
         gateway = json.loads(Path('/run/b300/gateway-status.json').read_text())
         arb = gateway.get('arbitration') or {}
         if (arb.get('active_modes') or arb.get('factory_gate', 'normal') != 'normal' or
                 gateway.get('channels',{}).get('laser_ota',{}).get('client_connected')):
             raise RuntimeError('Transport acquired by another operation')
         # Stop the old OTA owner first, before its admission lease expires.
+        services_touched = True
         for name in ('otad', 'gatewayd', 'b300-webui'):
             run('systemctl', 'stop', name)
         # Preserve all relevant systemd drop-ins and auth; never print credentials.
@@ -166,6 +190,8 @@ def apply(args, config):
             (Path('/etc/systemd/system')/(name+'.service')).write_text(text)
         launcher.write_text('#!/bin/sh\nexec env PYTHONPATH='+shlex.quote(str(args.root))+' /usr/bin/python3 -m agvctl2 "$@"\n')
         launcher.chmod(0o755)
+        shutil.copy2(release/'tools/service-check', service_launcher)
+        service_launcher.chmod(0o755)
         run('systemctl','daemon-reload')
         for name in SERVICES:
             run('systemctl','start',name)
@@ -181,9 +207,14 @@ def apply(args, config):
         (backup/'restore.json').write_text(json.dumps(record,indent=2))
         for path in [backup,*backup.rglob('*')]:
             os.chown(path,account.pw_uid,account.pw_gid)
+        if controller_stopped:
+            run('systemctl', 'start', controller)
         print(json.dumps({'ok':True,'release':str(release),'backup':str(backup),
-                          'controller_started':False,'mcu_flashed':False},indent=2))
+                          'controller_started':controller_stopped,'mcu_flashed':False},indent=2))
+        controller_stopped = False
     except BaseException:
+        if not services_touched:
+            raise
         for name in reversed(SERVICES):
             subprocess.run(['systemctl','stop',name],capture_output=True)
         if old_target:
@@ -194,6 +225,10 @@ def apply(args, config):
         for original,saved in reversed(moves):
             if Path(saved).exists():
                 Path(original).parent.mkdir(parents=True,exist_ok=True);shutil.move(saved,original)
+        if (backup/'service-check-launcher').exists():
+            shutil.copy2(backup/'service-check-launcher', service_launcher)
+        else:
+            service_launcher.unlink(missing_ok=True)
         if (backup/'agvctl2-launcher').exists():
             shutil.copy2(backup/'agvctl2-launcher',launcher)
         else:
@@ -207,11 +242,13 @@ def apply(args, config):
         raise
     finally:
         # If a refusal happened before otad stopped, release its reservation.
-        if active('otad'):
+        if lease and lease.get('ok') and active('otad'):
             try:
                 request_json('/run/b300/otad.sock', {'action':'firmware-library-lease-release','token':lease.get('token')})
             except (OSError,ValueError):
                 pass
+        if controller_stopped:
+            run('systemctl', 'start', controller)
 
 
 def main():
@@ -221,9 +258,14 @@ def main():
     parser.add_argument('--user',default='admin')
     parser.add_argument('--retire-factory',action='store_true')
     parser.add_argument('--apply',action='store_true')
+    parser.add_argument('--manage-controller',action='store_true')
+    parser.add_argument('--with-watch',action='store_true')
+    parser.add_argument('--uart')
+    parser.add_argument('--link',choices=('uart','rs485'))
     args=parser.parse_args()
     current=yaml.safe_load((args.root/'gateway.yaml').read_text())
-    candidate=merged_config(current,retire_factory=args.retire_factory)
+    candidate=merged_config(current,retire_factory=args.retire_factory,with_watch=args.with_watch,
+                            uart=args.uart,link=args.link)
     print(json.dumps({'uart':candidate['drivers']['stm32_uart']['connection']['port'],
                       'channels':{name:channel.get('channel_id') for name,channel in candidate['channels'].items()},
                       'apply':args.apply},indent=2))
