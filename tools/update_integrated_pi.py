@@ -126,9 +126,6 @@ def apply(args, config):
     service_launcher = Path('/usr/local/bin/service-check')
     if service_launcher.exists():
         shutil.copy2(service_launcher, backup/'service-check-launcher')
-    launcher = Path('/usr/local/bin/agvctl2')
-    if launcher.exists():
-        shutil.copy2(launcher, backup/'agvctl2-launcher')
     moves = []
     retired_states = {}
     # This existing API also works on the original NAS/legacy daemon. It
@@ -188,8 +185,6 @@ def apply(args, config):
             text = text.replace('/home/admin/B300_OTA',str(home)).replace('User=admin','User='+args.user).replace('Group=admin','Group='+args.user)
             text = text.replace('[Service]','[Service]\nEnvironment=B300_OTA_HOME='+str(home),1)
             (Path('/etc/systemd/system')/(name+'.service')).write_text(text)
-        launcher.write_text('#!/bin/sh\nexec env PYTHONPATH='+shlex.quote(str(args.root))+' /usr/bin/python3 -m agvctl2 "$@"\n')
-        launcher.chmod(0o755)
         shutil.copy2(release/'tools/service-check', service_launcher)
         service_launcher.chmod(0o755)
         run('systemctl','daemon-reload')
@@ -229,10 +224,6 @@ def apply(args, config):
             shutil.copy2(backup/'service-check-launcher', service_launcher)
         else:
             service_launcher.unlink(missing_ok=True)
-        if (backup/'agvctl2-launcher').exists():
-            shutil.copy2(backup/'agvctl2-launcher',launcher)
-        else:
-            launcher.unlink(missing_ok=True)
         subprocess.run(['systemctl','daemon-reload'],capture_output=True)
         for name in SERVICES:
             if states[name]:subprocess.run(['systemctl','start',name],capture_output=True)

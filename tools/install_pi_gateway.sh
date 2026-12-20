@@ -156,7 +156,7 @@ if [[ -f $ROOT/gateway.yaml ]]; then
   systemctl enable gatewayd otad b300-webui
   setup_watch
   install -o root -g root -m 0755 "$ROOT/tools/service-check" /usr/local/bin/service-check
-  echo "Upgraded B300 Gateway, Watch and agvctl2 at $ROOT"
+  echo "Upgraded B300 Gateway, Watch and service-check at $ROOT"
   exit 0
 fi
 
@@ -173,7 +173,7 @@ if [[ -n $LINK ]]; then
   [[ $LINK != rs485 ]] || label='Main STM32 RS485'
   sed -i -E "0,/^    label:/s|^    label:.*$|    label: $label|" "$ROOT/gateway.yaml"
 fi
-runuser -u "$RUN_USER" -- python3 -m compileall -q "$ROOT/gateway" "$ROOT/gatewayd.py" "$ROOT/tools" "$ROOT/agvctl2"
+runuser -u "$RUN_USER" -- python3 -m compileall -q "$ROOT/gateway" "$ROOT/gatewayd.py" "$ROOT/tools"
 cd "$ROOT"
 runuser -u "$RUN_USER" -- python3 -c "from gateway.config import load_gateway_config; load_gateway_config('gateway.yaml'); print('gateway.yaml OK')"
 
@@ -224,7 +224,5 @@ setup_watch
 wait_symlink /run/b300/tty-laser-ota 30
 wait_symlink /run/b300/tty-service 30
 install -d -m 0755 /usr/local/bin
-printf '#!/bin/bash\nexec env PYTHONPATH=%q /usr/bin/python3 -m agvctl2 "$@"\n' "$ROOT" > /usr/local/bin/agvctl2
-chmod 0755 /usr/local/bin/agvctl2
 install -o root -g root -m 0755 "$ROOT/tools/service-check" /usr/local/bin/service-check
-echo "Installed B300 Gateway, Watch and agvctl2 at $ROOT"
+echo "Installed B300 Gateway, Watch and service-check at $ROOT"

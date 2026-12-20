@@ -3,7 +3,17 @@ import asyncio
 from dataclasses import dataclass
 from time import monotonic
 
-from agvctl2.service_client import MAX_PAYLOAD as SERVICE_MAX_PAYLOAD, crc8
+SERVICE_MAX_PAYLOAD = 432
+
+
+def crc8(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ (7 if crc & 128 else 0)) & 255
+    return crc
+
 from tools.laser_ota.laser_ota import CHUNK, parse_frame
 
 from .protocols.base import FrameProtocol

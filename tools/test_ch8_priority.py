@@ -3,8 +3,11 @@ import asyncio
 from pathlib import Path
 import unittest
 
-from agvctl2.motion import REQUEST
-from agvctl2.service_client import encode_frame
+import runpy
+import struct
+service = runpy.run_path(str(Path(__file__).with_name("service-check")))
+encode_frame = service["encode_service"]
+REQUEST = struct.Struct("<HBBIIhh")
 from gateway.config import load_gateway_config
 from gateway.router import GatewayRouter
 
@@ -30,10 +33,10 @@ class ControlPriorityTests(unittest.IsolatedAsyncioTestCase):
                 await finish_watch.wait()
 
         router.turns.exchange = exchange
-        move = encode_frame(1, 18, REQUEST.pack(2, 2, 0, 1, 1, 5, 5), session=1)
+        move = encode_frame(1, 1, REQUEST.pack(2, 2, 0, 1, 1, 5, 5))
         for request, expected in ((move, ["watch", "service", "vda"]),
-                                  (encode_frame(2, 16), ["watch", "service", "vda"]),
-                                  (encode_frame(3, 18), ["watch", "service", "vda"])):
+                                  (encode_frame(1, 2, struct.pack("<H", 16)), ["watch", "service", "vda"]),
+                                  (encode_frame(1, 3, struct.pack("<H", 18)), ["watch", "service", "vda"])):
             order.clear()
             entered.clear()
             finish_watch.clear()

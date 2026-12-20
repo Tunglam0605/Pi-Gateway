@@ -112,7 +112,7 @@ channels:
   service:
     enabled: true
     protected: false
-    label: agvctl2 Service
+    label: CH8 Service
     driver: stm32_uart
     protocol: mux_v1
     channel_id: 8

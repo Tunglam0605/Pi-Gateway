@@ -1,6 +1,6 @@
 # B300 Pi Gateway + Watch · 2026-11-25
 
-Gói cài đầy đủ cho Pi, gồm Gateway MUX, VDA, OTA Main, Watch CH5, OTA laser CH7 và `agvctl2` CH8. Gói cũng chỉnh ngưỡng RX cho PL011 tương thích.
+Gói cài đầy đủ cho Pi, gồm Gateway MUX, VDA, OTA Main, Watch CH5, OTA laser CH7 và `service-check` CH8. Gói cũng chỉnh ngưỡng RX cho PL011 tương thích.
 Ví dụ cài hoặc nâng cấp từ thư mục đã giải nén, với xe dùng UART trực tiếp:
 
 ```bash
